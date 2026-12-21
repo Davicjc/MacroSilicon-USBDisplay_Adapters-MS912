@@ -3,6 +3,7 @@
 #include <linux/array_size.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
+#include <linux/moduleparam.h>
 #include <linux/workqueue.h>
 
 #include <drm/drm_atomic_state_helper.h>
@@ -318,6 +319,21 @@ static int ms912x_add_ypbpr_modes(struct drm_connector *connector)
 	return ms912x_add_cea_modes(connector, vics, ARRAY_SIZE(vics));
 }
 
+/* Preferred mode when an HDMI/VGA monitor gives no EDID (common on VGA).
+ * 1024x768 is the safe default for unknown monitors, but on some
+ * monitors it shows only green noise while their native mode works, so
+ * let the user pick it: ms912x.noedid_width=1920 ms912x.noedid_height=1080
+ */
+static int noedid_width = 1024;
+module_param(noedid_width, int, 0644);
+MODULE_PARM_DESC(noedid_width,
+		 "Preferred width when the monitor has no EDID (default 1024)");
+
+static int noedid_height = 768;
+module_param(noedid_height, int, 0644);
+MODULE_PARM_DESC(noedid_height,
+		 "Preferred height when the monitor has no EDID (default 768)");
+
 static int
 ms912x_add_default_hdmi_vga_modes(struct drm_connector *connector)
 {
@@ -328,7 +344,7 @@ ms912x_add_default_hdmi_vga_modes(struct drm_connector *connector)
 	count = drm_add_modes_noedid(connector, mode_config->max_width,
 				     mode_config->max_height);
 	if (count)
-		drm_set_preferred_mode(connector, 1024, 768);
+		drm_set_preferred_mode(connector, noedid_width, noedid_height);
 
 	return count;
 }
