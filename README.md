@@ -86,6 +86,9 @@ sudo bash desinstalar.sh
   ~7 quadros por segundo. Isso é limite físico da porta.
 - **VGA sem EDID**: se o monitor ou o cabo VGA não entregam o EDID, o driver oferece os modos
   padrão (até 1920×1200) e o desktop começa em 1024×768.
+  Em alguns monitores o 1024×768 mostra só chuvisco verde, enquanto o modo nativo funciona.
+  Escolha o modo preferido com as opções `noedid_width`/`noedid_height`, por exemplo em
+  `/etc/modprobe.d/ms912x.conf`: `options ms912x noedid_width=1920 noedid_height=1080`.
 - **X11 com placa AMD (amdgpu): não desligue o TearFree.** Com `Option "TearFree" "off"`, o
   monitor USB volta com a parte de cima preta quando é reconectado com a sessão aberta. Deixe o
   padrão ("auto").
