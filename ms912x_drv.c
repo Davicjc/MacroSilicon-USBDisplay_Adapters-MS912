@@ -157,7 +157,9 @@ static void ms912x_switch_on(struct ms912x_device *ms912x,
 {
 	int ret;
 
-	ret = ms912x_power_on(ms912x);
+	ret = ms912x_select_port(ms912x);
+	if (!ret)
+		ret = ms912x_power_on(ms912x);
 	if (!ret)
 		ret = ms912x_set_resolution(ms912x, mode);
 	if (!ret)

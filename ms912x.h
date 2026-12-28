@@ -49,6 +49,7 @@ struct drm_edid;
 
 #define MS912X_REQ_TYPE_WRITE_6_BYTES	0xa6
 #define MS912X_REQ_TYPE_READ_BYTE	0xb5
+#define MS912X_REQ_TYPE_WRITE_BYTE	0xb6
 #define MS912X_REQ_TYPE_READ_FLASH	0xf5
 
 #define MS912X_REG_VIDEO_PORT		0x0031
@@ -267,10 +268,12 @@ void ms912x_restore_display(struct ms912x_device *ms912x, bool mode_set);
 int ms912x_read_byte(struct ms912x_device *ms912x, u16 address);
 int ms912x_read_bytes(struct ms912x_device *ms912x, u16 address, void *buf,
 		      size_t len);
+int ms912x_write_byte(struct ms912x_device *ms912x, u16 address, u8 value);
 int ms912x_read_custom_timing(struct ms912x_device *ms912x,
 			      struct ms912x_custom_mode *modes,
 			      unsigned int *num_modes);
 int ms912x_connector_init(struct ms912x_device *ms912x);
+int ms912x_select_port(struct ms912x_device *ms912x);
 void ms912x_hpd_work(struct work_struct *work);
 void ms912x_start(struct ms912x_device *ms912x);
 void ms912x_stop(struct ms912x_device *ms912x);

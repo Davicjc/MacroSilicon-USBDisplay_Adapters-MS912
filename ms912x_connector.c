@@ -6,6 +6,7 @@
 #include <linux/jiffies.h>
 #include <linux/lockdep.h>
 #include <linux/minmax.h>
+#include <linux/moduleparam.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
 
@@ -19,6 +20,57 @@
 #include <drm/drm_print.h>
 
 #include "ms912x.h"
+
+static int ms912x_forced_port = -1;
+module_param_named(port_type, ms912x_forced_port, int, 0644);
+MODULE_PARM_DESC(port_type,
+		 "Video output: 2 = VGA, 5 = HDMI, -1 = the one the chip reports (default). A change applies at once, -1 when the adapter was unplugged for 5 seconds");
+
+/*
+ * With a monitor that has no EDID, VGA adapters can report a TV output, and
+ * the chip then generates a TV signal. Use VGA instead.
+ * HDMI is also what the chip reports after power-up, until it has found a VGA
+ * monitor. So once it has, HDMI means nothing until that monitor is gone.
+ */
+static int ms912x_pick_port(struct ms912x_device *ms912x, int detected)
+{
+	int forced = READ_ONCE(ms912x_forced_port);
+
+	if (forced >= MS912X_VIDEO_PORT_CVBS &&
+	    forced <= MS912X_VIDEO_PORT_DIGITAL)
+		return forced;
+
+	switch (detected) {
+	case MS912X_VIDEO_PORT_CVBS:
+	case MS912X_VIDEO_PORT_SVIDEO:
+	case MS912X_VIDEO_PORT_CVBS_SVIDEO:
+		return MS912X_VIDEO_PORT_VGA;
+	case MS912X_VIDEO_PORT_HDMI:
+		if (READ_ONCE(ms912x->port_type) == MS912X_VIDEO_PORT_VGA)
+			return MS912X_VIDEO_PORT_VGA;
+		return detected;
+	default:
+		return detected;
+	}
+}
+
+/* On a mode set the chip enables the output named in its port register */
+int ms912x_select_port(struct ms912x_device *ms912x)
+{
+	int detected, port;
+
+	detected = ms912x_read_byte(ms912x, MS912X_REG_VIDEO_PORT);
+	if (detected < 0)
+		return detected;
+
+	port = ms912x_pick_port(ms912x, detected);
+	if (port == detected)
+		return 0;
+
+	drm_info(&ms912x->drm, "changing video port type from %d to %d\n",
+		 detected, port);
+	return ms912x_write_byte(ms912x, MS912X_REG_VIDEO_PORT, port);
+}
 
 static int ms912x_read_edid(void *data, u8 *buf, unsigned int block, size_t len)
 {
@@ -129,7 +181,7 @@ void ms912x_hpd_work(struct work_struct *work)
 
 	connected = plugged_in && ms912x_find_monitor(ms912x, &detected);
 	if (connected)
-		port_type = detected;
+		port_type = ms912x_pick_port(ms912x, detected);
 
 	/* Ignore a single-sample glitch.  The Windows driver also waits
 	 * 200 ms after HPD before reading EDID.
@@ -163,7 +215,8 @@ void ms912x_hpd_work(struct work_struct *work)
 	setup = connected && !READ_ONCE(ms912x->ready);
 	if (setup) {
 		drm_info(&ms912x->drm,
-			 "video port type %d\n", port_type);
+			 "chip reports video port type %d, using %d\n",
+			 detected, port_type);
 		edid = ms912x_read_monitor_edid(ms912x);
 		/* The monitor may have disappeared while we were reading. */
 		if (!ms912x_find_monitor(ms912x, &detected2)) {

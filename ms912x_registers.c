@@ -109,6 +109,17 @@ int ms912x_read_byte(struct ms912x_device *ms912x, u16 address)
 	return data;
 }
 
+int ms912x_write_byte(struct ms912x_device *ms912x, u16 address, u8 value)
+{
+	struct ms912x_request request = {
+		.type = MS912X_REQ_TYPE_WRITE_BYTE,
+		.addr = cpu_to_be16(address),
+		.data = { value },
+	};
+
+	return ms912x_control(ms912x, &request, false);
+}
+
 static int ms912x_read_flash(struct ms912x_device *ms912x, u32 address,
 			     void *data, size_t len)
 {
