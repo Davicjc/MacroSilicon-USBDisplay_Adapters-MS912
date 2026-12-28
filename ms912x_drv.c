@@ -1,60 +1,65 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/dma-mapping.h>
+#include <linux/err.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
-#include <linux/pm.h>
+#include <linux/platform_device.h>
+#include <linux/rwsem.h>
+#include <linux/string.h>
 #include <linux/usb.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 
-#include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
-#include <drm/drm_fbdev_shmem.h>
+#include <drm/drm_edid.h>
 #include <drm/drm_file.h>
 #include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_gem_shmem_helper.h>
-#include <drm/drm_managed.h>
-#include <drm/drm_modeset_helper.h>
 #include <drm/drm_ioctl.h>
-#include <drm/drm_probe_helper.h>
+#include <drm/drm_managed.h>
+#include <drm/drm_modeset_lock.h>
 #include <drm/drm_print.h>
 
 #include "ms912x.h"
 
-static void ms912x_hpd_cleanup(void *data)
+/*
+ * The card exists for as long as the module is loaded, and plugging in the
+ * adapter only connects a monitor to it. A card that came and went with the
+ * adapter would be trouble: Xorg can crash when a card vanishes, and KDE
+ * Plasma 5 can't switch on the outputs of one that appears after login.
+ */
+static struct platform_device *ms912x_pdev;
+static struct ms912x_device *ms912x_card;
+
+/*
+ * Xorg waits for vblank events, which this driver doesn't send, unless the
+ * device's path contains "usb" (see msEnableSharedPixmapFlipping()).
+ */
+#define MS912X_CARD_NAME	"ms912x-usb"
+
+/*
+ * Returns the adapter, which then stays until ms912x_put_adapter(), or NULL
+ * if there is none. Don't nest these calls.
+ */
+struct usb_device *ms912x_get_adapter(struct ms912x_device *ms912x)
 {
-	ms912x_hpd_stop(data);
+	down_read(&ms912x->intf_lock);
+	if (ms912x->intf)
+		return interface_to_usbdev(ms912x->intf);
+
+	up_read(&ms912x->intf_lock);
+	return NULL;
 }
 
-static int ms912x_usb_suspend(struct usb_interface *interface,
-			      pm_message_t message)
+void ms912x_put_adapter(struct ms912x_device *ms912x)
 {
-	struct ms912x_device *ms912x = usb_get_intfdata(interface);
-	int ret;
-
-	ms912x_hpd_stop(ms912x);
-	ret = drm_mode_config_helper_suspend(&ms912x->drm);
-	if (ret)
-		ms912x_hpd_start(ms912x);
-
-	return ret;
-}
-
-static int ms912x_usb_resume(struct usb_interface *interface)
-{
-	struct ms912x_device *ms912x = usb_get_intfdata(interface);
-	int ret;
-
-	ret = drm_mode_config_helper_resume(&ms912x->drm);
-	if (!ret)
-		ms912x_hpd_start(ms912x);
-
-	return ret;
+	up_read(&ms912x->intf_lock);
 }
 
 DEFINE_DRM_GEM_FOPS(ms912x_driver_fops);
@@ -65,7 +70,6 @@ static const struct drm_driver ms912x_drm_driver = {
 	/* GEM hooks */
 	.fops = &ms912x_driver_fops,
 	DRM_GEM_SHMEM_DRIVER_OPS,
-	DRM_FBDEV_SHMEM_DRIVER_OPS,
 
 	.name = DRIVER_NAME,
 	.desc = DRIVER_DESC,
@@ -114,33 +118,83 @@ static const struct ms912x_mode ms912x_mode_list[] = {
 	MS912X_MODE(1920, 1080, 60, 0x81), /* 60.00 Hz */
 };
 
-static const struct ms912x_mode *
-ms912x_get_mode(struct ms912x_device *ms912x,
-		const struct drm_display_mode *mode)
+static bool ms912x_mode_matches(const struct ms912x_mode *ms_mode,
+				const struct drm_display_mode *mode)
+{
+	return ms_mode->width == mode->hdisplay &&
+	       ms_mode->height == mode->vdisplay &&
+	       ms_mode->hz == drm_mode_vrefresh(mode);
+}
+
+static bool ms912x_get_mode(struct ms912x_device *ms912x,
+			    const struct drm_display_mode *mode,
+			    struct ms912x_mode *found)
 {
 	unsigned int i;
-	int width = mode->hdisplay;
-	int height = mode->vdisplay;
-	int hz = drm_mode_vrefresh(mode);
 
+	mutex_lock(&ms912x->hpd_lock);
 	for (i = 0; i < ms912x->num_custom_modes; i++) {
-		const struct ms912x_mode *custom_mode =
-			&ms912x->custom_modes[i].mode;
-
-		if (custom_mode->width == width &&
-		    custom_mode->height == height &&
-		    custom_mode->hz == hz)
-			return custom_mode;
-	}
-
-	for (i = 0; i < ARRAY_SIZE(ms912x_mode_list); i++) {
-		if (ms912x_mode_list[i].width == width &&
-		    ms912x_mode_list[i].height == height &&
-		    ms912x_mode_list[i].hz == hz) {
-			return &ms912x_mode_list[i];
+		if (ms912x_mode_matches(&ms912x->custom_modes[i].mode, mode)) {
+			*found = ms912x->custom_modes[i].mode;
+			mutex_unlock(&ms912x->hpd_lock);
+			return true;
 		}
 	}
-	return NULL;
+	mutex_unlock(&ms912x->hpd_lock);
+
+	for (i = 0; i < ARRAY_SIZE(ms912x_mode_list); i++) {
+		if (ms912x_mode_matches(&ms912x_mode_list[i], mode)) {
+			*found = ms912x_mode_list[i];
+			return true;
+		}
+	}
+	return false;
+}
+
+/* The callers of these two hold seq_lock */
+static void ms912x_switch_on(struct ms912x_device *ms912x,
+			     const struct ms912x_mode *mode)
+{
+	int ret;
+
+	ret = ms912x_power_on(ms912x);
+	if (!ret)
+		ret = ms912x_set_resolution(ms912x, mode);
+	if (!ret)
+		return;
+
+	WRITE_ONCE(ms912x->ready, false);
+	if (ret != -ENODEV)
+		drm_err(&ms912x->drm, "failed to set display mode: %d\n", ret);
+}
+
+static void ms912x_switch_off(struct ms912x_device *ms912x)
+{
+	int ret = ms912x_power_off(ms912x);
+
+	if (ret && ret != -ENODEV)
+		drm_err(&ms912x->drm, "failed to power off display: %d\n", ret);
+	/* If it refuses, still try to switch on when that comes next */
+	if (ret == -ETIMEDOUT)
+		WRITE_ONCE(ms912x->ready, false);
+}
+
+/*
+ * Takes seq_lock for a change by the desktop. Returns false, and doesn't wait
+ * for an adapter that may not answer, if the change can't be sent now. It isn't
+ * lost: hpd_work sends the desktop's latest state once it has set ready.
+ */
+static bool ms912x_lock_if_ready(struct ms912x_device *ms912x)
+{
+	if (!READ_ONCE(ms912x->ready))
+		return false;
+
+	mutex_lock(&ms912x->seq_lock);
+	if (ms912x->ready)
+		return true;
+
+	mutex_unlock(&ms912x->seq_lock);
+	return false;
 }
 
 static void ms912x_crtc_atomic_enable(struct drm_crtc *crtc,
@@ -148,44 +202,80 @@ static void ms912x_crtc_atomic_enable(struct drm_crtc *crtc,
 {
 	struct drm_crtc_state *crtc_state =
 		drm_atomic_get_new_crtc_state(state, crtc);
-	struct drm_device *dev = crtc->dev;
-	struct ms912x_device *ms912x = to_ms912x(dev);
-	const struct ms912x_mode *ms_mode;
-	int ret;
+	struct ms912x_device *ms912x = to_ms912x(crtc->dev);
+	struct ms912x_mode ms_mode;
 
-	ms_mode = ms912x_get_mode(ms912x, &crtc_state->mode);
-	if (!ms_mode) {
-		drm_err(dev, "unsupported mode passed to CRTC enable\n");
+	if (!ms912x_get_mode(ms912x, &crtc_state->mode, &ms_mode)) {
+		drm_err(crtc->dev, "unsupported mode passed to CRTC enable\n");
 		return;
 	}
 
-	mutex_lock(&ms912x->seq_lock);
-	ret = ms912x_power_on(ms912x);
-	if (ret) {
-		drm_err(dev, "failed to power on display: %d\n", ret);
-		goto unlock;
+	if (ms912x_lock_if_ready(ms912x)) {
+		ms912x_switch_on(ms912x, &ms_mode);
+		mutex_unlock(&ms912x->seq_lock);
 	}
-
-	ret = ms912x_set_resolution(ms912x, ms_mode);
-	if (ret)
-		drm_err(dev, "failed to set display mode: %d\n", ret);
-unlock:
-	mutex_unlock(&ms912x->seq_lock);
 }
 
 static void ms912x_crtc_atomic_disable(struct drm_crtc *crtc,
 				       struct ms912x_atomic_state *state)
 {
-	struct drm_device *dev = crtc->dev;
-	struct ms912x_device *ms912x = to_ms912x(dev);
-	int ret;
+	struct ms912x_device *ms912x = to_ms912x(crtc->dev);
 
 	cancel_work_sync(&ms912x->request.work);
+	/* Switching on copies the whole screen anyway */
+	WRITE_ONCE(ms912x->missed, false);
+	if (ms912x_lock_if_ready(ms912x)) {
+		ms912x_switch_off(ms912x);
+		mutex_unlock(&ms912x->seq_lock);
+	}
+}
+
+void ms912x_set_ready(struct ms912x_device *ms912x, bool ready)
+{
 	mutex_lock(&ms912x->seq_lock);
-	ret = ms912x_power_off(ms912x);
+	WRITE_ONCE(ms912x->ready, ready);
 	mutex_unlock(&ms912x->seq_lock);
-	if (ret && ret != -ENODEV)
-		drm_err(dev, "failed to power off display: %d\n", ret);
+}
+
+/*
+ * Brings an adapter that is new, was away, or lost its settings during sleep
+ * to the state that the desktop left the display in: mode and picture, or off.
+ * Without a mode set it only sends what is missing in the picture.
+ */
+void ms912x_restore_display(struct ms912x_device *ms912x, bool mode_set)
+{
+	struct drm_device *dev = &ms912x->drm;
+	struct drm_modeset_acquire_ctx ctx;
+	struct ms912x_atomic_state *state;
+	struct drm_crtc_state *crtc_state;
+	int ret;
+
+	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
+	if (mode_set)
+		ms912x_set_ready(ms912x, true);
+	state = drm_atomic_helper_duplicate_state(dev, &ctx);
+	if (IS_ERR(state)) {
+		ret = PTR_ERR(state);
+	} else {
+		crtc_state = drm_atomic_get_new_crtc_state(state, &ms912x->crtc);
+		if (crtc_state && crtc_state->active) {
+			crtc_state->mode_changed = mode_set;
+			ret = drm_atomic_helper_commit_duplicated_state(state,
+									&ctx);
+		} else if (mode_set) {
+			mutex_lock(&ms912x->seq_lock);
+			ms912x_switch_off(ms912x);
+			mutex_unlock(&ms912x->seq_lock);
+		}
+		ms912x_atomic_state_put(state);
+	}
+	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
+	if (ret) {
+		if (mode_set)
+			ms912x_set_ready(ms912x, false);
+		drm_err_ratelimited(dev, "failed to restore the display: %d\n",
+				    ret);
+	}
 }
 
 static enum drm_mode_status
@@ -193,12 +283,9 @@ ms912x_crtc_mode_valid(struct drm_crtc *crtc,
 		       const struct drm_display_mode *mode)
 {
 	struct ms912x_device *ms912x = to_ms912x(crtc->dev);
-	const struct ms912x_mode *ms_mode = ms912x_get_mode(ms912x, mode);
+	struct ms912x_mode ms_mode;
 
-	if (!ms_mode)
-		return MODE_BAD;
-
-	return MODE_OK;
+	return ms912x_get_mode(ms912x, mode, &ms_mode) ? MODE_OK : MODE_BAD;
 }
 
 static int ms912x_plane_atomic_check(struct drm_plane *plane,
@@ -236,7 +323,9 @@ static void ms912x_plane_atomic_update(struct drm_plane *plane,
 	struct drm_crtc_state *new_crtc_state;
 	struct drm_shadow_plane_state *shadow_plane_state;
 	struct ms912x_device *ms912x = to_ms912x(plane->dev);
+	struct iosys_map map;
 	struct drm_rect rect;
+	int x, y;
 
 	old_plane_state = drm_atomic_get_old_plane_state(state, plane);
 	new_plane_state = drm_atomic_get_new_plane_state(state, plane);
@@ -247,20 +336,33 @@ static void ms912x_plane_atomic_update(struct drm_plane *plane,
 						       new_plane_state->crtc);
 	shadow_plane_state = to_drm_shadow_plane_state(new_plane_state);
 
-	/* Damage from the previous mode may not fit the new framebuffer. */
+	/* Damage from the previous mode may not fit the new one. */
 	if (drm_atomic_crtc_needs_modeset(new_crtc_state)) {
 		mutex_lock(&ms912x->shadow_lock);
 		ms912x_clear_rect(&ms912x->dirty_rect);
 		ms912x_clear_rect(&ms912x->sent_rect);
 		ms912x->shadow_valid = false;
+		ms912x->width = new_crtc_state->mode.hdisplay;
+		ms912x->height = new_crtc_state->mode.vdisplay;
 		mutex_unlock(&ms912x->shadow_lock);
 	}
 
-	if (drm_atomic_helper_damage_merged(old_plane_state, new_plane_state,
-					    &rect))
-		ms912x_fb_send_rect(new_plane_state->fb,
-				    &shadow_plane_state->data[0],
-				    &shadow_plane_state->fmtcnv_state, &rect);
+	if (!drm_atomic_helper_damage_merged(old_plane_state, new_plane_state,
+					     &rect))
+		return;
+
+	/* The screen can show any part of a larger framebuffer */
+	x = new_plane_state->src.x1 >> 16;
+	y = new_plane_state->src.y1 >> 16;
+	map = IOSYS_MAP_INIT_OFFSET(&shadow_plane_state->data[0],
+				    y * new_plane_state->fb->pitches[0] +
+				    x * 4);
+	drm_rect_translate(&rect, -x, -y);
+	/* and the framebuffer can begin outside of the screen */
+	if (!drm_rect_intersect(&rect, &new_plane_state->dst))
+		return;
+	ms912x_fb_send_rect(new_plane_state->fb, &map,
+			    &shadow_plane_state->fmtcnv_state, &rect);
 }
 
 static const struct drm_crtc_helper_funcs ms912x_crtc_helper_funcs = {
@@ -296,81 +398,53 @@ static const u32 ms912x_plane_formats[] = {
 	DRM_FORMAT_XRGB8888,
 };
 
-static const u8 ms912x_bulk_out_endpoints[] = {
-	MS912X_BULK_OUT_ENDPOINT, 0
-};
-
-static int ms912x_usb_probe(struct usb_interface *interface,
-			    const struct usb_device_id *id)
+static void ms912x_free_buffers(struct drm_device *dev, void *unused)
 {
+	struct ms912x_device *ms912x = to_ms912x(dev);
+
+	ms912x_free_request(&ms912x->request);
+	vfree(ms912x->shadow);
+	drm_edid_free(ms912x->edid);
+}
+
+static int ms912x_init_card(struct ms912x_device *ms912x)
+{
+	struct drm_device *dev = &ms912x->drm;
 	int ret;
-	unsigned int i;
-	struct ms912x_device *ms912x;
-	struct drm_device *dev;
-	struct device *dma_dev;
-	struct usb_device *usbdev;
 
-	ms912x = devm_drm_dev_alloc(&interface->dev, &ms912x_drm_driver,
-				    struct ms912x_device, drm);
-	if (IS_ERR(ms912x))
-		return PTR_ERR(ms912x);
-
-	ms912x->intf = interface;
-	ret = devm_mutex_init(&interface->dev, &ms912x->ctrl_lock);
-	if (ret)
-		return ret;
-	ret = devm_mutex_init(&interface->dev, &ms912x->shadow_lock);
-	if (ret)
-		return ret;
-
-	ret = devm_mutex_init(&interface->dev, &ms912x->seq_lock);
-	if (ret)
-		return ret;
-
-	ret = devm_mutex_init(&interface->dev, &ms912x->hpd_lock);
-	if (ret)
-		return ret;
-
+	init_rwsem(&ms912x->intf_lock);
+	mutex_init(&ms912x->ctrl_lock);
+	mutex_init(&ms912x->seq_lock);
+	mutex_init(&ms912x->hpd_lock);
+	mutex_init(&ms912x->shadow_lock);
 	INIT_DELAYED_WORK(&ms912x->hpd_work, ms912x_hpd_work);
-	ms912x->hpd_status = connector_status_unknown;
-	ms912x->edid = NULL;
-	ms912x->edid_state = MS912X_EDID_NONE;
-	ms912x->hpd_enabled = false;
+	ms912x->port_type = MS912X_VIDEO_PORT_UNKNOWN;
+	ms912x_clear_rect(&ms912x->dirty_rect);
+	ms912x_clear_rect(&ms912x->sent_rect);
 
-	ret = devm_add_action_or_reset(&interface->dev, ms912x_hpd_cleanup,
-				       ms912x);
+	/* Other GPUs map the buffers that they share with this device */
+	ret = dma_coerce_mask_and_coherent(dev->dev, DMA_BIT_MASK(64));
 	if (ret)
 		return ret;
 
-	if (!usb_check_bulk_endpoints(interface, ms912x_bulk_out_endpoints))
-		return -ENXIO;
+	ret = drmm_add_action_or_reset(dev, ms912x_free_buffers, NULL);
+	if (ret)
+		return ret;
 
-	ret = ms912x_read_custom_timing(ms912x);
-	if (ret < 0) {
-		drm_warn(&ms912x->drm,
-			 "failed to read custom timing: %d\n", ret);
-	}
-	for (i = 0; i < ms912x->num_custom_modes; i++) {
-		const struct ms912x_mode *mode = &ms912x->custom_modes[i].mode;
+	ms912x->shadow = vzalloc(MS912X_SHADOW_SIZE);
+	if (!ms912x->shadow)
+		return -ENOMEM;
 
-		drm_info(&ms912x->drm,
-			 "custom mode %dx%d@%d uses mode 0x%02x\n",
-			 mode->width, mode->height, mode->hz, mode->mode);
-	}
+	ret = ms912x_init_request(ms912x, &ms912x->request,
+				  MS912X_MAX_TRANSFER_LEN);
+	if (ret)
+		return ret;
 
-	usbdev = interface_to_usbdev(interface);
-	ms912x->bulk_pipe =
-		usb_sndbulkpipe(usbdev, MS912X_BULK_OUT_ENDPOINT);
-	dev = &ms912x->drm;
+	ms912x->workqueue =
+		drmm_alloc_ordered_workqueue(dev, DRIVER_NAME, 0);
+	if (IS_ERR(ms912x->workqueue))
+		return PTR_ERR(ms912x->workqueue);
 
-	dma_dev = usb_intf_get_dma_device(interface);
-	if (dma_dev) {
-		drm_dev_set_dma_dev(dev, dma_dev);
-		put_device(dma_dev);
-	} else {
-		drm_warn(dev,
-			 "buffer sharing not supported\n"); /* not an error */
-	}
 	ret = drmm_mode_config_init(dev);
 	if (ret)
 		return ret;
@@ -382,94 +456,223 @@ static int ms912x_usb_probe(struct usb_interface *interface,
 	dev->mode_config.funcs = &ms912x_mode_config_funcs;
 	dev->mode_config.helper_private = &ms912x_mode_config_helper_funcs;
 
-	/* This stops weird behavior in the device */
-	mutex_lock(&ms912x->seq_lock);
-	ret = ms912x_set_resolution(ms912x, &ms912x_mode_list[0]);
-	mutex_unlock(&ms912x->seq_lock);
-	if (ret)
-		return ret;
-
-	ms912x->workqueue =
-		drmm_alloc_ordered_workqueue(dev, DRIVER_NAME, 0);
-	if (IS_ERR(ms912x->workqueue))
-		return PTR_ERR(ms912x->workqueue);
-
-	ms912x->shadow = vzalloc(MS912X_SHADOW_SIZE);
-	if (!ms912x->shadow)
-		return -ENOMEM;
-
-	ret = ms912x_init_request(ms912x, &ms912x->request,
-				  MS912X_MAX_TRANSFER_LEN);
-	if (ret)
-		goto err_free_shadow;
-
 	ret = drm_universal_plane_init(dev, &ms912x->plane, 0,
 				       &ms912x_plane_funcs,
 				       ms912x_plane_formats,
 				       ARRAY_SIZE(ms912x_plane_formats), NULL,
 				       DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (ret)
-		goto err_free_request;
-
+		return ret;
 	drm_plane_helper_add(&ms912x->plane, &ms912x_plane_helper_funcs);
 	drm_plane_enable_fb_damage_clips(&ms912x->plane);
-	ms912x_clear_rect(&ms912x->dirty_rect);
-	ms912x_clear_rect(&ms912x->sent_rect);
 
 	ret = drm_crtc_init_with_planes(dev, &ms912x->crtc, &ms912x->plane,
 					NULL, &ms912x_crtc_funcs, NULL);
 	if (ret)
-		goto err_free_request;
-
+		return ret;
 	drm_crtc_helper_add(&ms912x->crtc, &ms912x_crtc_helper_funcs);
 
 	ret = ms912x_connector_init(ms912x);
 	if (ret)
-		goto err_free_request;
+		return ret;
 
 	drm_mode_config_reset(dev);
+	return drm_dev_register(dev, 0);
+}
 
-	usb_set_intfdata(interface, ms912x);
+static int ms912x_create_card(void)
+{
+	int ret;
 
-	ret = drm_dev_register(dev, 0);
-	if (ret)
-		goto err_free_request;
+	ms912x_pdev = platform_device_register_simple(MS912X_CARD_NAME,
+						      PLATFORM_DEVID_NONE,
+						      NULL, 0);
+	if (IS_ERR(ms912x_pdev))
+		return PTR_ERR(ms912x_pdev);
 
-	drm_client_setup(dev, NULL);
+	if (!devres_open_group(&ms912x_pdev->dev, NULL, GFP_KERNEL)) {
+		ret = -ENOMEM;
+		goto err_unregister;
+	}
 
-	/* HPD is polled by the driver, not by DRM core. */
-	ms912x_hpd_start(ms912x);
+	ms912x_card = devm_drm_dev_alloc(&ms912x_pdev->dev, &ms912x_drm_driver,
+					 struct ms912x_device, drm);
+	if (IS_ERR(ms912x_card))
+		ret = PTR_ERR(ms912x_card);
+	else
+		ret = ms912x_init_card(ms912x_card);
+	if (!ret)
+		return 0;
 
-	return 0;
-
-err_free_request:
-	ms912x_free_request(&ms912x->request);
-err_free_shadow:
-	vfree(ms912x->shadow);
+	devres_release_group(&ms912x_pdev->dev, NULL);
+err_unregister:
+	platform_device_unregister(ms912x_pdev);
 	return ret;
+}
+
+static void ms912x_destroy_card(void)
+{
+	ms912x_stop(ms912x_card);
+	drm_dev_unregister(&ms912x_card->drm);
+	drm_atomic_helper_shutdown(&ms912x_card->drm);
+	cancel_work_sync(&ms912x_card->request.work);
+	devres_release_group(&ms912x_pdev->dev, NULL);
+	platform_device_unregister(ms912x_pdev);
+}
+
+static const u8 ms912x_bulk_out_endpoints[] = {
+	MS912X_BULK_OUT_ENDPOINT, 0
+};
+
+/* Held while an adapter comes, goes, falls asleep or wakes up */
+static DEFINE_MUTEX(ms912x_attach_lock);
+
+static void ms912x_set_adapter(struct ms912x_device *ms912x,
+			       struct usb_interface *interface)
+{
+	ms912x_stop(ms912x);
+	down_write(&ms912x->intf_lock);
+	ms912x->intf = interface;
+	if (interface)
+		ms912x->bulk_pipe =
+			usb_sndbulkpipe(interface_to_usbdev(interface),
+					MS912X_BULK_OUT_ENDPOINT);
+	up_write(&ms912x->intf_lock);
+}
+
+static void ms912x_init_adapter(struct ms912x_device *ms912x)
+{
+	const struct usb_device_descriptor *usb =
+		&interface_to_usbdev(ms912x->intf)->descriptor;
+	struct ms912x_custom_mode modes[MS912X_MAX_CUSTOM_MODES];
+	unsigned int i, num_modes;
+	bool same;
+	int ret;
+
+	ret = ms912x_read_custom_timing(ms912x, modes, &num_modes);
+	if (ret)
+		drm_warn(&ms912x->drm,
+			 "failed to read custom timing: %d\n", ret);
+	for (i = 0; i < num_modes; i++)
+		drm_info(&ms912x->drm, "custom mode %dx%d@%d uses mode 0x%02x\n",
+			 modes[i].mode.width, modes[i].mode.height,
+			 modes[i].mode.hz, modes[i].mode.mode);
+
+	mutex_lock(&ms912x->hpd_lock);
+	/*
+	 * After a longer time, at another USB port, with another USB ID or with
+	 * other custom modes it may be another adapter. Then forget the last
+	 * one, which also makes hpd_work tell the desktop.
+	 */
+	same = ms912x->connected && !memcmp(&ms912x->usb, usb, sizeof(*usb)) &&
+	       !strcmp(ms912x->usb_name, dev_name(&ms912x->intf->dev));
+	if (!ret)
+		same = same && num_modes == ms912x->num_custom_modes &&
+		       !memcmp(ms912x->custom_modes, modes,
+			       num_modes * sizeof(*modes));
+	if (!same) {
+		memcpy(ms912x->custom_modes, modes, num_modes * sizeof(*modes));
+		ms912x->num_custom_modes = num_modes;
+		strscpy(ms912x->usb_name, dev_name(&ms912x->intf->dev),
+			sizeof(ms912x->usb_name));
+		ms912x->usb = *usb;
+		WRITE_ONCE(ms912x->port_type, MS912X_VIDEO_PORT_UNKNOWN);
+	}
+	mutex_unlock(&ms912x->hpd_lock);
+
+	/* This stops weird behavior in the device */
+	mutex_lock(&ms912x->seq_lock);
+	ret = ms912x_set_resolution(ms912x, &ms912x_mode_list[0]);
+	mutex_unlock(&ms912x->seq_lock);
+	if (ret)
+		drm_warn(&ms912x->drm, "failed to set the first mode: %d\n",
+			 ret);
+}
+
+/* Afterwards nothing happens until ms912x_start() */
+static void ms912x_switch_off_and_stop(struct ms912x_device *ms912x)
+{
+	ms912x_stop(ms912x);
+	mutex_lock(&ms912x->seq_lock);
+	ms912x_switch_off(ms912x);
+	mutex_unlock(&ms912x->seq_lock);
+}
+
+static int ms912x_usb_probe(struct usb_interface *interface,
+			    const struct usb_device_id *id)
+{
+	struct ms912x_device *ms912x = ms912x_card;
+
+	if (!usb_check_bulk_endpoints(interface, ms912x_bulk_out_endpoints))
+		return -ENXIO;
+
+	mutex_lock(&ms912x_attach_lock);
+	/*
+	 * An adapter that moves to another port may arrive there before it is
+	 * reported as gone from the old one. So the latest adapter is used, and
+	 * the callbacks below ignore all others.
+	 */
+	if (ms912x->intf) {
+		dev_info(&interface->dev, "replaces the adapter at %s\n",
+			 dev_name(&ms912x->intf->dev));
+		ms912x_switch_off_and_stop(ms912x);
+	}
+	usb_set_intfdata(interface, ms912x);
+	ms912x_set_adapter(ms912x, interface);
+	ms912x_init_adapter(ms912x);
+	ms912x_start(ms912x);
+	mutex_unlock(&ms912x_attach_lock);
+	return 0;
 }
 
 static void ms912x_usb_disconnect(struct usb_interface *interface)
 {
 	struct ms912x_device *ms912x = usb_get_intfdata(interface);
-	struct drm_device *dev = &ms912x->drm;
 
-	drm_dev_unplug(dev);
-	ms912x_hpd_stop(ms912x);
-	drm_atomic_helper_shutdown(dev);
-	cancel_work_sync(&ms912x->request.work);
-	ms912x_free_request(&ms912x->request);
-	vfree(ms912x->shadow);
+	mutex_lock(&ms912x_attach_lock);
+	if (ms912x->intf == interface) {
+		/* The adapter is still there if only the driver goes */
+		ms912x_switch_off_and_stop(ms912x);
+		ms912x_set_adapter(ms912x, NULL);
+		ms912x_start(ms912x);
+	}
+	mutex_unlock(&ms912x_attach_lock);
 }
 
-static void ms912x_usb_shutdown(struct usb_interface *interface)
+/* Also runs at shutdown */
+static void ms912x_usb_stop(struct usb_interface *interface)
 {
 	struct ms912x_device *ms912x = usb_get_intfdata(interface);
 
-	ms912x_hpd_stop(ms912x);
-	drm_atomic_helper_shutdown(&ms912x->drm);
+	mutex_lock(&ms912x_attach_lock);
+	if (ms912x->intf == interface)
+		ms912x_switch_off_and_stop(ms912x);
+	mutex_unlock(&ms912x_attach_lock);
 }
 
+static int ms912x_usb_suspend(struct usb_interface *interface,
+			      pm_message_t message)
+{
+	ms912x_usb_stop(interface);
+	return 0;
+}
+
+static int ms912x_usb_resume(struct usb_interface *interface)
+{
+	struct ms912x_device *ms912x = usb_get_intfdata(interface);
+
+	mutex_lock(&ms912x_attach_lock);
+	/* Finds the monitor again and restores the display */
+	if (ms912x->intf == interface)
+		ms912x_start(ms912x);
+	mutex_unlock(&ms912x_attach_lock);
+	return 0;
+}
+
+/*
+ * No MODULE_DEVICE_TABLE(): the module has to be loaded at boot, before Xorg
+ * starts, and not when the adapter is plugged in.
+ */
 static const struct usb_device_id id_table[] = {
 	/* USB 2 */
 	{ USB_DEVICE_AND_INTERFACE_INFO(0x534d, 0x6021, 0xff, 0x00, 0x00) },
@@ -481,7 +684,6 @@ static const struct usb_device_id id_table[] = {
 	{ USB_DEVICE_AND_INTERFACE_INFO(0x345f, 0x9135, 0xff, 0x00, 0x00) },
 	{ }
 };
-MODULE_DEVICE_TABLE(usb, id_table);
 
 static struct usb_driver ms912x_driver = {
 	.name = DRIVER_NAME,
@@ -490,13 +692,39 @@ static struct usb_driver ms912x_driver = {
 	.suspend = ms912x_usb_suspend,
 	.resume = ms912x_usb_resume,
 	.reset_resume = ms912x_usb_resume,
-	.shutdown = ms912x_usb_shutdown,
+	.shutdown = ms912x_usb_stop,
 	.id_table = id_table,
-	/* Probe waits for the chip to detect the monitor (see connector.c) */
+	/* Probe waits for the slow HID bus */
 	.driver = {
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
-module_usb_driver(ms912x_driver);
+
+static int __init ms912x_init(void)
+{
+	int ret;
+
+	/* "nomodeset": Xorg must find nothing but the firmware's display */
+	if (drm_firmware_drivers_only())
+		return -ENODEV;
+
+	ret = ms912x_create_card();
+	if (ret)
+		return ret;
+
+	ret = usb_register(&ms912x_driver);
+	if (ret)
+		ms912x_destroy_card();
+	return ret;
+}
+module_init(ms912x_init);
+
+static void __exit ms912x_exit(void)
+{
+	usb_deregister(&ms912x_driver);
+	ms912x_destroy_card();
+}
+module_exit(ms912x_exit);
+
 MODULE_DESCRIPTION(DRIVER_DESC);
 MODULE_LICENSE("GPL");

@@ -20,7 +20,6 @@
 #include <linux/workqueue.h>
 
 #include <drm/drm_cache.h>
-#include <drm/drm_drv.h>
 #include <drm/drm_format_helper.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_framebuffer_helper.h>
@@ -44,6 +43,17 @@ void ms912x_clear_rect(struct drm_rect *rect)
 	rect->y1 = INT_MAX;
 	rect->x2 = 0;
 	rect->y2 = 0;
+}
+
+static void ms912x_add_dirty(struct ms912x_device *ms912x,
+			     const struct drm_rect *rect)
+{
+	struct drm_rect *dirty = &ms912x->dirty_rect;
+
+	dirty->x1 = min(dirty->x1, rect->x1);
+	dirty->y1 = min(dirty->y1, rect->y1);
+	dirty->x2 = max(dirty->x2, rect->x2);
+	dirty->y2 = max(dirty->y2, rect->y2);
 }
 
 static void ms912x_xrgb_to_yuv422_line(u8 *transfer_buffer,
@@ -74,24 +84,29 @@ static size_t ms912x_fill_transfer(void *dst, const void *shadow,
 	return width * 2 * height + MS912X_FRAME_OVERHEAD;
 }
 
+#define MS912X_BULK_TIMEOUT_MS	2000	/* a full picture takes about 130 ms */
+#define MS912X_BULK_TRIES	3
+
 static int ms912x_send_request(struct ms912x_usb_request *request)
 {
 	struct ms912x_device *ms912x = request->ms912x;
-	struct usb_device *usbdev = interface_to_usbdev(ms912x->intf);
+	struct usb_device *usbdev;
 	struct usb_sg_request *sgr = &request->sgr;
 	struct sg_table *transfer_sgt = &request->transfer_sgt;
-	int idx, ret;
+	int ret;
 
-	if (!drm_dev_enter(&ms912x->drm, &idx))
+	usbdev = ms912x_get_adapter(ms912x);
+	if (!usbdev)
 		return -ENODEV;
 
 	ret = usb_sg_init(sgr, usbdev, ms912x->bulk_pipe, 0, transfer_sgt->sgl,
 			  transfer_sgt->nents, request->transfer_len,
 			  GFP_KERNEL);
 	if (ret)
-		goto dev_exit;
+		goto put_adapter;
 
-	mod_timer(&request->timer, jiffies + msecs_to_jiffies(5000));
+	mod_timer(&request->timer,
+		  jiffies + msecs_to_jiffies(MS912X_BULK_TIMEOUT_MS));
 	usb_sg_wait(sgr);
 
 	if (!timer_delete_sync(&request->timer))
@@ -101,8 +116,11 @@ static int ms912x_send_request(struct ms912x_usb_request *request)
 	else if (sgr->bytes != request->transfer_len)
 		ret = -EIO;
 
-dev_exit:
-	drm_dev_exit(idx);
+	if (ret == -EPIPE && usb_clear_halt(usbdev, ms912x->bulk_pipe))
+		ret = -ETIMEDOUT;
+
+put_adapter:
+	ms912x_put_adapter(ms912x);
 	return ret;
 }
 
@@ -110,6 +128,8 @@ dev_exit:
  * Sends damage accumulated in the shadow buffer until there is none left.
  * Damage arriving during a transfer is merged and sent by the next loop, so
  * nothing is dropped and the compositor never waits on USB.
+ * After a failed transfer it isn't known what the device shows, so everything
+ * is sent again. If that doesn't help, hpd_work has to look after the adapter.
  */
 static void ms912x_request_work(struct work_struct *work)
 {
@@ -117,16 +137,14 @@ static void ms912x_request_work(struct work_struct *work)
 		container_of(work, struct ms912x_usb_request, work);
 	struct ms912x_device *ms912x = request->ms912x;
 	struct drm_rect rect;
-	int ret;
+	int ret, tries = MS912X_BULK_TRIES;
 
 	for (;;) {
-		mutex_lock(&ms912x->shadow_lock);
-		if (drm_rect_width(&ms912x->dirty_rect) <= 0 ||
-		    drm_rect_height(&ms912x->dirty_rect) <= 0) {
-			mutex_unlock(&ms912x->shadow_lock);
+		/* ms912x_stop() clears this first, and then waits for us */
+		if (!READ_ONCE(ms912x->ready))
 			return;
-		}
 
+		mutex_lock(&ms912x->shadow_lock);
 		/*
 		 * The device double buffers, so also resend the last rect.
 		 * UYVY stores pixels in pairs, so expand to complete pairs.
@@ -136,9 +154,15 @@ static void ms912x_request_work(struct work_struct *work)
 		rect.y1 = min(ms912x->dirty_rect.y1, ms912x->sent_rect.y1);
 		rect.x2 = min_t(int, ALIGN(max(ms912x->dirty_rect.x2,
 					       ms912x->sent_rect.x2), 2),
-				ms912x->fb_width);
+				ms912x->width);
 		rect.y2 = min(max(ms912x->dirty_rect.y2, ms912x->sent_rect.y2),
-			      ms912x->fb_height);
+			      ms912x->height);
+		if (!ms912x->shadow_valid ||
+		    !drm_rect_visible(&ms912x->dirty_rect) ||
+		    !drm_rect_visible(&rect)) {
+			mutex_unlock(&ms912x->shadow_lock);
+			return;
+		}
 		ms912x->sent_rect = ms912x->dirty_rect;
 		ms912x_clear_rect(&ms912x->dirty_rect);
 
@@ -147,10 +171,27 @@ static void ms912x_request_work(struct work_struct *work)
 		mutex_unlock(&ms912x->shadow_lock);
 
 		ret = ms912x_send_request(request);
-		if (ret < 0 && ret != -ENODEV)
+		if (!ret) {
+			tries = MS912X_BULK_TRIES;
+			continue;
+		}
+
+		if (ret == -ENODEV || ret == -ESHUTDOWN)
+			tries = 1;	/* unplugged */
+		else
 			drm_err_ratelimited(&ms912x->drm,
 					    "failed to send framebuffer: %d\n",
 					    ret);
+		if (ret == -ETIMEDOUT || !--tries) {
+			ms912x_set_ready(ms912x, false);
+			return;
+		}
+
+		mutex_lock(&ms912x->shadow_lock);
+		drm_rect_init(&ms912x->dirty_rect, 0, 0, ms912x->width,
+			      ms912x->height);
+		ms912x->sent_rect = ms912x->dirty_rect;
+		mutex_unlock(&ms912x->shadow_lock);
 	}
 }
 
@@ -266,11 +307,6 @@ static void ms912x_xrgb_to_yuv422_line(u8 *transfer_buffer,
 }
 
 /*
- * Copies damage into the shadow buffer and marks what really changed as dirty.
- * Clients often report the whole window as damaged for a few changed pixels,
- * and every byte counts on USB 2.
- */
-/*
  * Framebuffers imported from another GPU (reverse PRIME) are usually mapped
  * write-combined, where plain CPU loads are very slow. drm_memcpy_from_wc()
  * uses streaming loads for the 16 byte aligned part; copy the tail normally.
@@ -289,16 +325,25 @@ static void ms912x_copy_line_from_fb(void *dst, const struct iosys_map *row,
 				      len - fast);
 }
 
-int ms912x_fb_send_rect(struct drm_framebuffer *fb, const struct iosys_map *map,
+/*
+ * Copies damage into the shadow buffer and marks what really changed as dirty.
+ * Clients often report the whole window as damaged for a few changed pixels,
+ * and every byte counts on USB 2.
+ * If this fails, for example because a signal interrupts Xorg while it waits
+ * for the other GPU, hpd_work soon repeats it for the whole screen.
+ */
+void ms912x_fb_send_rect(struct drm_framebuffer *fb, const struct iosys_map *map,
 			struct drm_format_conv_state *fmtcnv_state,
 			struct drm_rect *rect)
 {
 	struct ms912x_device *ms912x = to_ms912x(fb->dev);
-	struct drm_rect *dirty = &ms912x->dirty_rect;
 	struct drm_rect changed;
 	struct iosys_map fb_map;
 	__le32 *line, *old;
-	int ret, y, l, r, width;
+	int y, l, r, width;
+
+	if (ms912x->missed)
+		drm_rect_init(rect, 0, 0, ms912x->width, ms912x->height);
 
 	/*
 	 * Start on a 16 byte boundary so drm_memcpy_from_wc() can use its
@@ -306,20 +351,18 @@ int ms912x_fb_send_rect(struct drm_framebuffer *fb, const struct iosys_map *map,
 	 * comparison below.
 	 */
 	rect->x1 = ALIGN_DOWN(rect->x1, MS912X_WC_COPY_ALIGN / 4);
-	rect->x2 = min_t(int, rect->x2, fb->width);
-	rect->y2 = min_t(int, rect->y2, fb->height);
+	rect->x2 = min(rect->x2, ms912x->width);
+	rect->y2 = min(rect->y2, ms912x->height);
 	width = drm_rect_width(rect);
 	if (width <= 0)
-		return 0;
+		return;
 
 	line = drm_format_conv_state_reserve(fmtcnv_state,
 					     width * sizeof(*line), GFP_KERNEL);
-	if (!line)
-		return -ENOMEM;
-
-	ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
-	if (ret < 0)
-		return ret;
+	if (!line || drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE)) {
+		WRITE_ONCE(ms912x->missed, true);
+		return;
+	}
 
 	ms912x_clear_rect(&changed);
 	mutex_lock(&ms912x->shadow_lock);
@@ -350,17 +393,12 @@ int ms912x_fb_send_rect(struct drm_framebuffer *fb, const struct iosys_map *map,
 		changed.y2 = y + 1;
 	}
 	ms912x->shadow_valid = true;
+	WRITE_ONCE(ms912x->missed, false);
 
-	dirty->x1 = min(dirty->x1, changed.x1);
-	dirty->y1 = min(dirty->y1, changed.y1);
-	dirty->x2 = max(dirty->x2, changed.x2);
-	dirty->y2 = max(dirty->y2, changed.y2);
-	ms912x->fb_width = fb->width;
-	ms912x->fb_height = fb->height;
+	ms912x_add_dirty(ms912x, &changed);
 	mutex_unlock(&ms912x->shadow_lock);
 
 	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
 	if (changed.y2)
 		queue_work(ms912x->workqueue, &ms912x->request.work);
-	return 0;
 }

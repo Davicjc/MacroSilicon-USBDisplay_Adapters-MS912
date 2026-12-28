@@ -6,6 +6,7 @@
 #include <linux/bits.h>
 #include <linux/limits.h>
 #include <linux/mutex.h>
+#include <linux/rwsem.h>
 #include <linux/scatterlist.h>
 #include <linux/timer_types.h>
 #include <linux/types.h>
@@ -26,14 +27,16 @@
 struct drm_edid;
 
 /*
- * Linux 7.2 renamed struct drm_atomic_state to struct drm_atomic_commit in
- * the CRTC/plane helper callbacks. Pick the right one so the same source
+ * Linux 7.2 renamed struct drm_atomic_state to struct drm_atomic_commit, and
+ * drm_atomic_state_put() with it. Pick the right ones so the same source
  * builds (e.g. through DKMS) on both sides of the change.
  */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
 #define ms912x_atomic_state drm_atomic_commit
+#define ms912x_atomic_state_put drm_atomic_commit_put
 #else
 #define ms912x_atomic_state drm_atomic_state
+#define ms912x_atomic_state_put drm_atomic_state_put
 #endif
 
 #define DRIVER_NAME "ms912x"
@@ -122,17 +125,14 @@ struct ms912x_custom_mode {
 		.width = w, .height = h, .hz = z, .mode = m                    \
 	}
 
-enum ms912x_edid_state {
-	MS912X_EDID_NONE,
-	MS912X_EDID_VALID,
-	MS912X_EDID_FAILED,
-};
+#define MS912X_MAX_CUSTOM_MODES	2
 
 struct ms912x_device {
 	struct drm_device drm;
+	/* The adapter, or NULL. See ms912x_get_adapter() */
 	struct usb_interface *intf;
+	struct rw_semaphore intf_lock;
 	unsigned int bulk_pipe;
-	enum ms912x_video_port port_type;
 	struct workqueue_struct *workqueue;
 	/* Serializes HID control request/response sequences */
 	struct mutex ctrl_lock;
@@ -143,35 +143,51 @@ struct ms912x_device {
 	 * scanning out a half black, corrupted frame. Taken before ctrl_lock.
 	 */
 	struct mutex seq_lock;
+	/*
+	 * The desktop's changes only reach the adapter while this is set.
+	 * hpd_work sets it for a monitor that it finds, and then sends mode and
+	 * picture. Whoever notices that something went wrong clears it, and
+	 * hpd_work starts over. Written under seq_lock.
+	 */
+	bool ready;
 
 	struct drm_connector connector;
 	struct drm_encoder encoder;
 	struct drm_crtc crtc;
 	struct drm_plane plane;
 
-	struct ms912x_custom_mode custom_modes[2];
-	unsigned int num_custom_modes;
-
 	/* Polls HPD status ourselves instead of letting DRM core poll the
 	 * connector.  EDID is read asynchronously before a connect event
 	 * is reported, so userspace never blocks on the slow HID bus.
 	 */
 	struct delayed_work hpd_work;
+	unsigned long last_seen;	/* the monitor by hpd_work, in jiffies */
+	unsigned long last_setup;	/* by hpd_work, in jiffies */
+	int setups;	/* by hpd_work, since one of them last held */
+	bool edid_kept;	/* by hpd_work, edid is older than the last setup */
+	char usb_name[32];	/* where the last adapter was plugged in */
+	struct usb_device_descriptor usb;	/* and what it was */
+	/* Protects everything up to num_custom_modes. Taken last */
 	struct mutex hpd_lock;
-	enum drm_connector_status hpd_status;
+	bool connected;
 	const struct drm_edid *edid;
-	enum ms912x_edid_state edid_state;
-	bool hpd_enabled;
+	enum ms912x_video_port port_type;
+	struct ms912x_custom_mode custom_modes[MS912X_MAX_CUSTOM_MODES];
+	unsigned int num_custom_modes;
 
-	/* Protects shadow*, dirty_rect, sent_rect, fb_width and fb_height */
+	/* Protects everything up to height */
 	struct mutex shadow_lock;
 	/* XRGB copy of the screen, sent to the device by request.work */
 	void *shadow;
 	bool shadow_valid;
 	struct drm_rect dirty_rect;
 	struct drm_rect sent_rect;
-	int fb_width;
-	int fb_height;
+	/* Of the current mode. Only mode sets change them */
+	int width;
+	int height;
+
+	/* A change of the screen didn't get into the shadow buffer */
+	bool missed;
 
 	struct ms912x_usb_request request;
 };
@@ -243,14 +259,21 @@ struct ms912x_custom_timing_record {
 
 #define to_ms912x(x) container_of(x, struct ms912x_device, drm)
 
+struct usb_device *ms912x_get_adapter(struct ms912x_device *ms912x);
+void ms912x_put_adapter(struct ms912x_device *ms912x);
+void ms912x_set_ready(struct ms912x_device *ms912x, bool ready);
+void ms912x_restore_display(struct ms912x_device *ms912x, bool mode_set);
+
 int ms912x_read_byte(struct ms912x_device *ms912x, u16 address);
 int ms912x_read_bytes(struct ms912x_device *ms912x, u16 address, void *buf,
 		      size_t len);
-int ms912x_read_custom_timing(struct ms912x_device *ms912x);
+int ms912x_read_custom_timing(struct ms912x_device *ms912x,
+			      struct ms912x_custom_mode *modes,
+			      unsigned int *num_modes);
 int ms912x_connector_init(struct ms912x_device *ms912x);
 void ms912x_hpd_work(struct work_struct *work);
-void ms912x_hpd_start(struct ms912x_device *ms912x);
-void ms912x_hpd_stop(struct ms912x_device *ms912x);
+void ms912x_start(struct ms912x_device *ms912x);
+void ms912x_stop(struct ms912x_device *ms912x);
 int ms912x_set_resolution(struct ms912x_device *ms912x,
 			  const struct ms912x_mode *mode);
 
@@ -258,7 +281,7 @@ int ms912x_power_on(struct ms912x_device *ms912x);
 int ms912x_power_off(struct ms912x_device *ms912x);
 
 void ms912x_clear_rect(struct drm_rect *rect);
-int ms912x_fb_send_rect(struct drm_framebuffer *fb, const struct iosys_map *map,
+void ms912x_fb_send_rect(struct drm_framebuffer *fb, const struct iosys_map *map,
 			struct drm_format_conv_state *fmtcnv_state,
 			struct drm_rect *rect);
 

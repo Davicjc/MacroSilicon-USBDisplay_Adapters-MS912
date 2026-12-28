@@ -9,7 +9,6 @@
 #include <linux/string.h>
 #include <linux/usb.h>
 
-#include <drm/drm_drv.h>
 #include <drm/drm_modes.h>
 
 #include "ms912x.h"
@@ -31,10 +30,11 @@ static_assert(sizeof(struct ms912x_flash_read_request) == MS912X_REPORT_SIZE);
 static int ms912x_control(struct ms912x_device *ms912x, void *report,
 			  bool read)
 {
-	struct usb_device *usb_dev = interface_to_usbdev(ms912x->intf);
-	int idx, ret, tries = MS912X_CTRL_TRIES;
+	struct usb_device *usb_dev;
+	int ret, tries = MS912X_CTRL_TRIES;
 
-	if (!drm_dev_enter(&ms912x->drm, &idx))
+	usb_dev = ms912x_get_adapter(ms912x);
+	if (!usb_dev)
 		return -ENODEV;
 
 	mutex_lock(&ms912x->ctrl_lock);
@@ -60,7 +60,7 @@ static int ms912x_control(struct ms912x_device *ms912x, void *report,
 	}
 	mutex_unlock(&ms912x->ctrl_lock);
 
-	drm_dev_exit(idx);
+	ms912x_put_adapter(ms912x);
 	return ret;
 }
 
@@ -247,7 +247,13 @@ ms912x_decode_custom_timing(struct ms912x_custom_mode *custom_mode,
 	return 0;
 }
 
-int ms912x_read_custom_timing(struct ms912x_device *ms912x)
+/*
+ * Fills in up to MS912X_MAX_CUSTOM_MODES modes. If this returns an error, some
+ * may be missing.
+ */
+int ms912x_read_custom_timing(struct ms912x_device *ms912x,
+			      struct ms912x_custom_mode *modes,
+			      unsigned int *num_modes)
 {
 	struct ms912x_custom_timing_record record;
 	unsigned int num_records, i;
@@ -255,7 +261,7 @@ int ms912x_read_custom_timing(struct ms912x_device *ms912x)
 	u8 marker[7];
 	int base, ret;
 
-	ms912x->num_custom_modes = 0;
+	*num_modes = 0;
 
 	base = ms912x_custom_timing_base(ms912x);
 	if (base < 0)
@@ -268,7 +274,7 @@ int ms912x_read_custom_timing(struct ms912x_device *ms912x)
 	if (!memcmp(marker, "modify1", sizeof(marker)))
 		num_records = 1;
 	else if (!memcmp(marker, "modify2", sizeof(marker)))
-		num_records = 2;
+		num_records = MS912X_MAX_CUSTOM_MODES;
 	else
 		return 0;
 
@@ -277,23 +283,16 @@ int ms912x_read_custom_timing(struct ms912x_device *ms912x)
 					base + MS912X_CUSTOM_TIMING_OFFSET +
 						i * MS912X_CUSTOM_TIMING_STRIDE,
 					&record, sizeof(record));
-		if (ret) {
+		if (!ret)
+			ret = ms912x_decode_custom_timing(&modes[*num_modes],
+							  &record);
+		if (ret)
 			error = ret;
-			continue;
-		}
-
-		ret = ms912x_decode_custom_timing(
-			&ms912x->custom_modes[ms912x->num_custom_modes],
-			&record);
-		if (ret) {
-			error = ret;
-			continue;
-		}
-
-		ms912x->num_custom_modes++;
+		else
+			(*num_modes)++;
 	}
 
-	return ms912x->num_custom_modes ? ms912x->num_custom_modes : error;
+	return error;
 }
 
 static int ms912x_write_6_bytes(struct ms912x_device *ms912x,
