@@ -71,6 +71,9 @@ static const struct drm_driver ms912x_drm_driver = {
 	/* GEM hooks */
 	.fops = &ms912x_driver_fops,
 	DRM_GEM_SHMEM_DRIVER_OPS,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 14, 0)
+	.date = "20261103",
+#endif
 
 	.name = DRIVER_NAME,
 	.desc = DRIVER_DESC,
@@ -756,6 +759,14 @@ static int ms912x_usb_resume(struct usb_interface *interface)
 	return 0;
 }
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
+/* struct usb_driver has no shutdown callback on these kernels */
+static void ms912x_dev_shutdown(struct device *dev)
+{
+	ms912x_usb_stop(to_usb_interface(dev));
+}
+#endif
+
 /*
  * No MODULE_DEVICE_TABLE(): the module has to be loaded at boot, before Xorg
  * starts, and not when the adapter is plugged in.
@@ -779,11 +790,16 @@ static struct usb_driver ms912x_driver = {
 	.suspend = ms912x_usb_suspend,
 	.resume = ms912x_usb_resume,
 	.reset_resume = ms912x_usb_resume,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
 	.shutdown = ms912x_usb_stop,
+#endif
 	.id_table = id_table,
 	/* Probe waits for the slow HID bus */
 	.driver = {
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
+		.shutdown = ms912x_dev_shutdown,
+#endif
 	},
 };
 

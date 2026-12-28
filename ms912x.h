@@ -24,6 +24,8 @@
 #include <drm/drm_plane.h>
 #include <drm/drm_rect.h>
 
+#include "ms912x_compat.h"
+
 struct drm_edid;
 
 /*
