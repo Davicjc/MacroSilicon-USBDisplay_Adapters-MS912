@@ -156,6 +156,7 @@ struct ms912x_device {
 	struct drm_encoder encoder;
 	struct drm_crtc crtc;
 	struct drm_plane plane;
+	struct drm_plane cursor_plane;
 
 	/* Polls HPD status ourselves instead of letting DRM core poll the
 	 * connector.  EDID is read asynchronously before a connect event
@@ -183,12 +184,16 @@ struct ms912x_device {
 	bool shadow_valid;
 	struct drm_rect dirty_rect;
 	struct drm_rect sent_rect;
+	/* Visible part of the mouse pointer, and its image from there on */
+	struct drm_rect cursor_rect;
+	__le32 *cursor;
 	/* Of the current mode. Only mode sets change them */
 	int width;
 	int height;
 
 	/* A change of the screen didn't get into the shadow buffer */
 	bool missed;
+	bool cursor_missed;	/* or into cursor */
 
 	struct ms912x_usb_request request;
 };
@@ -255,6 +260,9 @@ struct ms912x_custom_timing_record {
 /* drm_memcpy_from_wc() streaming loads need 16 byte alignment */
 #define MS912X_WC_COPY_ALIGN 16
 
+/* Width and height of the largest mouse pointer */
+#define MS912X_CURSOR_SIZE 64
+
 #define MS912X_SHADOW_PITCH (MS912X_MAX_WIDTH * 4)
 #define MS912X_SHADOW_SIZE (MS912X_SHADOW_PITCH * MS912X_MAX_HEIGHT)
 
@@ -287,6 +295,9 @@ void ms912x_clear_rect(struct drm_rect *rect);
 void ms912x_fb_send_rect(struct drm_framebuffer *fb, const struct iosys_map *map,
 			struct drm_format_conv_state *fmtcnv_state,
 			struct drm_rect *rect);
+void ms912x_set_cursor(struct ms912x_device *ms912x,
+		       const struct drm_plane_state *state,
+		       const struct iosys_map *map);
 
 void ms912x_free_request(struct ms912x_usb_request *request);
 int ms912x_init_request(struct ms912x_device *ms912x,

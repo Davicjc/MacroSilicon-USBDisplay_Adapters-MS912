@@ -13,6 +13,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
@@ -226,10 +227,20 @@ static void ms912x_crtc_atomic_disable(struct drm_crtc *crtc,
 	cancel_work_sync(&ms912x->request.work);
 	/* Switching on copies the whole screen anyway */
 	WRITE_ONCE(ms912x->missed, false);
+	WRITE_ONCE(ms912x->cursor_missed, false);
 	if (ms912x_lock_if_ready(ms912x)) {
 		ms912x_switch_off(ms912x);
 		mutex_unlock(&ms912x->seq_lock);
 	}
+}
+
+/* Sends picture and mouse pointer together, now that both are up to date */
+static void ms912x_crtc_atomic_flush(struct drm_crtc *crtc,
+				     struct ms912x_atomic_state *state)
+{
+	struct ms912x_device *ms912x = to_ms912x(crtc->dev);
+
+	queue_work(ms912x->workqueue, &ms912x->request.work);
 }
 
 void ms912x_set_ready(struct ms912x_device *ms912x, bool ready)
@@ -338,11 +349,15 @@ static void ms912x_plane_atomic_update(struct drm_plane *plane,
 						       new_plane_state->crtc);
 	shadow_plane_state = to_drm_shadow_plane_state(new_plane_state);
 
-	/* Damage from the previous mode may not fit the new one. */
+	/*
+	 * Damage from the previous mode may not fit the new one. The cursor
+	 * plane, if it is in use, is updated right after this one.
+	 */
 	if (drm_atomic_crtc_needs_modeset(new_crtc_state)) {
 		mutex_lock(&ms912x->shadow_lock);
 		ms912x_clear_rect(&ms912x->dirty_rect);
 		ms912x_clear_rect(&ms912x->sent_rect);
+		ms912x_clear_rect(&ms912x->cursor_rect);
 		ms912x->shadow_valid = false;
 		ms912x->width = new_crtc_state->mode.hdisplay;
 		ms912x->height = new_crtc_state->mode.vdisplay;
@@ -367,11 +382,43 @@ static void ms912x_plane_atomic_update(struct drm_plane *plane,
 			    &shadow_plane_state->fmtcnv_state, &rect);
 }
 
+static int ms912x_cursor_atomic_check(struct drm_plane *plane,
+				      struct ms912x_atomic_state *state)
+{
+	struct drm_plane_state *plane_state =
+		drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *crtc_state = NULL;
+
+	if (plane_state->crtc)
+		crtc_state = drm_atomic_get_new_crtc_state(state,
+							   plane_state->crtc);
+	if (plane_state->crtc_w > MS912X_CURSOR_SIZE ||
+	    plane_state->crtc_h > MS912X_CURSOR_SIZE)
+		return -EINVAL;
+
+	return drm_atomic_helper_check_plane_state(plane_state, crtc_state,
+						   DRM_PLANE_NO_SCALING,
+						   DRM_PLANE_NO_SCALING,
+						   true, true);
+}
+
+/* Is also called when the plane is switched off */
+static void ms912x_cursor_atomic_update(struct drm_plane *plane,
+					struct ms912x_atomic_state *state)
+{
+	struct drm_plane_state *plane_state =
+		drm_atomic_get_new_plane_state(state, plane);
+
+	ms912x_set_cursor(to_ms912x(plane->dev), plane_state,
+			  &to_drm_shadow_plane_state(plane_state)->data[0]);
+}
+
 static const struct drm_crtc_helper_funcs ms912x_crtc_helper_funcs = {
 	.mode_valid = ms912x_crtc_mode_valid,
 	.atomic_check = drm_crtc_helper_atomic_check,
 	.atomic_enable = ms912x_crtc_atomic_enable,
 	.atomic_disable = ms912x_crtc_atomic_disable,
+	.atomic_flush = ms912x_crtc_atomic_flush,
 };
 
 static const struct drm_crtc_funcs ms912x_crtc_funcs = {
@@ -389,6 +436,17 @@ static const struct drm_plane_helper_funcs ms912x_plane_helper_funcs = {
 	.atomic_update = ms912x_plane_atomic_update,
 };
 
+/*
+ * The adapter can't show a mouse pointer, so the driver adds it to the picture.
+ * Without this plane, Xorg would draw the pointer in software on the screens
+ * of all graphics cards, and there it flickers.
+ */
+static const struct drm_plane_helper_funcs ms912x_cursor_helper_funcs = {
+	DRM_GEM_SHADOW_PLANE_HELPER_FUNCS,
+	.atomic_check = ms912x_cursor_atomic_check,
+	.atomic_update = ms912x_cursor_atomic_update,
+};
+
 static const struct drm_plane_funcs ms912x_plane_funcs = {
 	.update_plane = drm_atomic_helper_update_plane,
 	.disable_plane = drm_atomic_helper_disable_plane,
@@ -398,6 +456,10 @@ static const struct drm_plane_funcs ms912x_plane_funcs = {
 
 static const u32 ms912x_plane_formats[] = {
 	DRM_FORMAT_XRGB8888,
+};
+
+static const u32 ms912x_cursor_formats[] = {
+	DRM_FORMAT_ARGB8888,
 };
 
 static void ms912x_free_buffers(struct drm_device *dev, void *unused)
@@ -423,6 +485,7 @@ static int ms912x_init_card(struct ms912x_device *ms912x)
 	ms912x->port_type = MS912X_VIDEO_PORT_UNKNOWN;
 	ms912x_clear_rect(&ms912x->dirty_rect);
 	ms912x_clear_rect(&ms912x->sent_rect);
+	ms912x_clear_rect(&ms912x->cursor_rect);
 
 	/* Other GPUs map the buffers that they share with this device */
 	ret = dma_coerce_mask_and_coherent(dev->dev, DMA_BIT_MASK(64));
@@ -435,6 +498,12 @@ static int ms912x_init_card(struct ms912x_device *ms912x)
 
 	ms912x->shadow = vzalloc(MS912X_SHADOW_SIZE);
 	if (!ms912x->shadow)
+		return -ENOMEM;
+
+	ms912x->cursor = drmm_kcalloc(dev, MS912X_CURSOR_SIZE *
+				      MS912X_CURSOR_SIZE,
+				      sizeof(*ms912x->cursor), GFP_KERNEL);
+	if (!ms912x->cursor)
 		return -ENOMEM;
 
 	ret = ms912x_init_request(ms912x, &ms912x->request,
@@ -455,6 +524,8 @@ static int ms912x_init_card(struct ms912x_device *ms912x)
 	dev->mode_config.max_width = MS912X_MAX_WIDTH;
 	dev->mode_config.min_height = 0;
 	dev->mode_config.max_height = MS912X_MAX_HEIGHT;
+	dev->mode_config.cursor_width = MS912X_CURSOR_SIZE;
+	dev->mode_config.cursor_height = MS912X_CURSOR_SIZE;
 	dev->mode_config.funcs = &ms912x_mode_config_funcs;
 	dev->mode_config.helper_private = &ms912x_mode_config_helper_funcs;
 
@@ -468,8 +539,22 @@ static int ms912x_init_card(struct ms912x_device *ms912x)
 	drm_plane_helper_add(&ms912x->plane, &ms912x_plane_helper_funcs);
 	drm_plane_enable_fb_damage_clips(&ms912x->plane);
 
+	ret = drm_universal_plane_init(dev, &ms912x->cursor_plane, 0,
+				       &ms912x_plane_funcs,
+				       ms912x_cursor_formats,
+				       ARRAY_SIZE(ms912x_cursor_formats), NULL,
+				       DRM_PLANE_TYPE_CURSOR, NULL);
+	if (ret)
+		return ret;
+	drm_plane_helper_add(&ms912x->cursor_plane, &ms912x_cursor_helper_funcs);
+	ret = drm_plane_create_blend_mode_property(
+		&ms912x->cursor_plane, BIT(DRM_MODE_BLEND_PREMULTI));
+	if (ret)
+		return ret;
+
 	ret = drm_crtc_init_with_planes(dev, &ms912x->crtc, &ms912x->plane,
-					NULL, &ms912x_crtc_funcs, NULL);
+					&ms912x->cursor_plane,
+					&ms912x_crtc_funcs, NULL);
 	if (ret)
 		return ret;
 	drm_crtc_helper_add(&ms912x->crtc, &ms912x_crtc_helper_funcs);

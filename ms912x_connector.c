@@ -246,7 +246,8 @@ void ms912x_hpd_work(struct work_struct *work)
 				       msecs_to_jiffies(MS912X_SETUP_HELD_MS)))
 			ms912x->setups = 0;
 		/* The desktop has no reason to repeat its last change */
-		if (connected && READ_ONCE(ms912x->missed))
+		if (connected && (READ_ONCE(ms912x->missed) ||
+				  READ_ONCE(ms912x->cursor_missed)))
 			ms912x_restore_display(ms912x, false);
 		if (connected && ms912x->edid_kept &&
 		    time_after(jiffies,
