@@ -44,14 +44,29 @@ dkms add "$NOME/$VERSAO"
 dkms build "$NOME/$VERSAO" -k "$KVER"
 dkms install "$NOME/$VERSAO" -k "$KVER"
 
-echo "==> [4/4] Carregando o driver..."
-if [ -d "/sys/module/$NOME" ]; then
-    echo "O $NOME já está carregado. A versão instalada vale a partir do próximo boot"
-    echo "(ou tire e recoloque o adaptador USB depois de: sudo modprobe -r $NOME)."
-else
-    modprobe "$NOME"
+echo "==> [4/4] Configurando o carregamento no boot..."
+# A placa de vídeo do driver existe enquanto o módulo está carregado. Por isso ele
+# carrega antes do desktop, mas depois das outras placas, que são as principais.
+placas=""
+for link in /sys/class/drm/card*/device/driver/module; do
+    [ -e "$link" ] || continue
+    modulo="$(basename "$(readlink -f "$link")")"
+    # No driver da NVIDIA, quem registra a placa é o nvidia_drm
+    [ "$modulo" != nvidia ] || modulo=nvidia_drm
+    case " $NOME$placas " in
+        *" $modulo "*) ;;
+        *) placas="$placas $modulo" ;;
+    esac
+done
+# Um arquivo com o mesmo nome em /etc continua valendo no lugar destes
+install -d /usr/lib/modules-load.d /usr/lib/modprobe.d /usr/share/X11/xorg.conf.d
+echo "$NOME" > "/usr/lib/modules-load.d/$NOME.conf"
+rm -f "/usr/lib/modprobe.d/$NOME-softdep.conf"
+if [ -n "$placas" ]; then
+    echo "softdep $NOME pre:$placas" > "/usr/lib/modprobe.d/$NOME-softdep.conf"
 fi
+install -m 644 "$DIR/10-$NOME.conf" /usr/share/X11/xorg.conf.d/
 
 echo
 dkms status "$NOME"
-echo "Pronto."
+echo "Pronto. Reinicie o computador para usar o driver."
