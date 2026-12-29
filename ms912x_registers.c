@@ -1,16 +1,68 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <asm/byteorder.h>
+#include <linux/build_bug.h>
+#include <linux/delay.h>
 #include <linux/hid.h>
 #include <linux/minmax.h>
 #include <linux/mutex.h>
 #include <linux/string.h>
 #include <linux/usb.h>
 
-#include <drm/drm_drv.h>
 #include <drm/drm_modes.h>
 
 #include "ms912x.h"
+
+#define MS912X_CTRL_TIMEOUT_MS	1000
+#define MS912X_CTRL_TRIES	3
+#define MS912X_CTRL_RETRY_MS	10
+
+#define MS912X_REPORT_SIZE	8
+static_assert(sizeof(struct ms912x_request) == MS912X_REPORT_SIZE);
+static_assert(sizeof(struct ms912x_write_request) == MS912X_REPORT_SIZE);
+static_assert(sizeof(struct ms912x_flash_read_request) == MS912X_REPORT_SIZE);
+
+/*
+ * Sends a report to the adapter and, for a read request, gets the answer in
+ * its place. All requests can be repeated, so a transfer error is no failure
+ * yet. An adapter that doesn't answer at all would only hold up the desktop.
+ */
+static int ms912x_control(struct ms912x_device *ms912x, void *report,
+			  bool read)
+{
+	struct usb_device *usb_dev;
+	int ret, tries = MS912X_CTRL_TRIES;
+
+	usb_dev = ms912x_get_adapter(ms912x);
+	if (!usb_dev)
+		return -ENODEV;
+
+	mutex_lock(&ms912x->ctrl_lock);
+	for (;;) {
+		ret = usb_control_msg_send(usb_dev, 0, HID_REQ_SET_REPORT,
+					   USB_DIR_OUT | USB_TYPE_CLASS |
+						   USB_RECIP_INTERFACE,
+					   0x0300, 0, report,
+					   MS912X_REPORT_SIZE,
+					   MS912X_CTRL_TIMEOUT_MS, GFP_KERNEL);
+		if (!ret && read)
+			ret = usb_control_msg_recv(usb_dev, 0,
+						   HID_REQ_GET_REPORT,
+						   USB_DIR_IN | USB_TYPE_CLASS |
+							   USB_RECIP_INTERFACE,
+						   0x0300, 0, report,
+						   MS912X_REPORT_SIZE,
+						   MS912X_CTRL_TIMEOUT_MS,
+						   GFP_KERNEL);
+		if (!ret || ret == -ENODEV || ret == -ETIMEDOUT || !--tries)
+			break;
+		msleep(MS912X_CTRL_RETRY_MS);
+	}
+	mutex_unlock(&ms912x->ctrl_lock);
+
+	ms912x_put_adapter(ms912x);
+	return ret;
+}
 
 /*
  * The XDATA read request returns up to four bytes in one response.
@@ -19,65 +71,30 @@
 int ms912x_read_bytes(struct ms912x_device *ms912x, u16 address, void *buf,
 		      size_t len)
 {
-	struct ms912x_request request;
-	struct usb_device *usb_dev;
 	u8 *dst = buf;
-	int idx, ret = 0;
-
-	if (!len)
-		return 0;
+	int ret;
 
 	if (len > MS912X_XDATA_SIZE - address)
 		return -ERANGE;
 
-	usb_dev = interface_to_usbdev(ms912x->intf);
-
 	while (len) {
 		size_t chunk = min_t(size_t, len, 4);
+		struct ms912x_request request = {
+			.type = MS912X_REQ_TYPE_READ_BYTE,
+			.addr = cpu_to_be16(address),
+		};
 
-		if (!drm_dev_enter(&ms912x->drm, &idx)) {
-			ret = -ENODEV;
-			break;
-		}
-
-		memset(&request, 0, sizeof(request));
-		request.type = MS912X_REQ_TYPE_READ_BYTE;
-		request.addr = cpu_to_be16(address);
-
-		/* Keep ctrl_lock per chunk so a concurrent modeset does
-		 * not wait for the whole transfer.
-		 */
-		mutex_lock(&ms912x->ctrl_lock);
-		ret = usb_control_msg_send(usb_dev, 0, HID_REQ_SET_REPORT,
-					   USB_DIR_OUT | USB_TYPE_CLASS |
-						   USB_RECIP_INTERFACE,
-					   0x0300, 0, &request,
-					   sizeof(request), USB_CTRL_SET_TIMEOUT,
-					   GFP_KERNEL);
+		ret = ms912x_control(ms912x, &request, true);
 		if (ret)
-			goto ctrl_unlock;
-
-		ret = usb_control_msg_recv(usb_dev, 0, HID_REQ_GET_REPORT,
-					   USB_DIR_IN | USB_TYPE_CLASS |
-						   USB_RECIP_INTERFACE,
-					   0x0300, 0, &request,
-					   sizeof(request), USB_CTRL_GET_TIMEOUT,
-					   GFP_KERNEL);
-		if (ret)
-			goto ctrl_unlock;
+			return ret;
 
 		memcpy(dst, request.data, chunk);
 		address += chunk;
 		dst += chunk;
 		len -= chunk;
-ctrl_unlock:
-		mutex_unlock(&ms912x->ctrl_lock);
-		drm_dev_exit(idx);
-		if (ret)
-			break;
 	}
 
-	return ret;
+	return 0;
 }
 
 int ms912x_read_byte(struct ms912x_device *ms912x, u16 address)
@@ -92,60 +109,44 @@ int ms912x_read_byte(struct ms912x_device *ms912x, u16 address)
 	return data;
 }
 
+int ms912x_write_byte(struct ms912x_device *ms912x, u16 address, u8 value)
+{
+	struct ms912x_request request = {
+		.type = MS912X_REQ_TYPE_WRITE_BYTE,
+		.addr = cpu_to_be16(address),
+		.data = { value },
+	};
+
+	return ms912x_control(ms912x, &request, false);
+}
+
 static int ms912x_read_flash(struct ms912x_device *ms912x, u32 address,
 			     void *data, size_t len)
 {
-	struct ms912x_flash_read_request request;
-	struct usb_device *usb_dev;
-	size_t offset = 0;
 	u8 *dst = data;
-	int idx, ret = 0;
+	int ret;
 
 	if (address > 0xffffff || len > 0x1000000 - address)
 		return -ERANGE;
 
-	if (!drm_dev_enter(&ms912x->drm, &idx))
-		return -ENODEV;
+	while (len) {
+		size_t chunk = min_t(size_t, len, MS912X_REPORT_SIZE);
+		struct ms912x_flash_read_request request = {
+			.type = MS912X_REQ_TYPE_READ_FLASH,
+			.addr = { address >> 16, address >> 8, address },
+		};
 
-	mutex_lock(&ms912x->ctrl_lock);
-	usb_dev = interface_to_usbdev(ms912x->intf);
-
-	while (offset < len) {
-		size_t chunk = min_t(size_t, len - offset, sizeof(request));
-		u32 current_address = address + offset;
-
-		memset(&request, 0, sizeof(request));
-		request.type = MS912X_REQ_TYPE_READ_FLASH;
-		request.addr[0] = current_address >> 16;
-		request.addr[1] = current_address >> 8;
-		request.addr[2] = current_address;
-
-		ret = usb_control_msg_send(usb_dev, 0, HID_REQ_SET_REPORT,
-					   USB_DIR_OUT | USB_TYPE_CLASS |
-						   USB_RECIP_INTERFACE,
-					   0x0300, 0, &request,
-					   sizeof(request),
-					   USB_CTRL_SET_TIMEOUT, GFP_KERNEL);
+		ret = ms912x_control(ms912x, &request, true);
 		if (ret)
-			goto ctrl_unlock;
+			return ret;
 
-		ret = usb_control_msg_recv(usb_dev, 0, HID_REQ_GET_REPORT,
-					   USB_DIR_IN | USB_TYPE_CLASS |
-						   USB_RECIP_INTERFACE,
-					   0x0300, 0, &request,
-					   sizeof(request),
-					   USB_CTRL_GET_TIMEOUT, GFP_KERNEL);
-		if (ret)
-			goto ctrl_unlock;
-
-		memcpy(dst + offset, &request, chunk);
-		offset += chunk;
+		memcpy(dst, &request, chunk);
+		address += chunk;
+		dst += chunk;
+		len -= chunk;
 	}
 
-ctrl_unlock:
-	mutex_unlock(&ms912x->ctrl_lock);
-	drm_dev_exit(idx);
-	return ret;
+	return 0;
 }
 
 static int ms912x_custom_timing_base(struct ms912x_device *ms912x)
@@ -213,7 +214,7 @@ ms912x_decode_custom_timing(struct ms912x_custom_mode *custom_mode,
 	unsigned int hblank, vblank;
 	int refresh;
 
-	if (!hactive || hactive > MS912X_MAX_WIDTH ||
+	if (!hactive || hactive % 2 || hactive > MS912X_MAX_WIDTH ||
 	    !vactive || vactive > MS912X_MAX_HEIGHT ||
 	    htotal <= hactive || vtotal <= vactive || !pixclk || !vfreq)
 		return -EINVAL;
@@ -257,7 +258,13 @@ ms912x_decode_custom_timing(struct ms912x_custom_mode *custom_mode,
 	return 0;
 }
 
-int ms912x_read_custom_timing(struct ms912x_device *ms912x)
+/*
+ * Fills in up to MS912X_MAX_CUSTOM_MODES modes. If this returns an error, some
+ * may be missing.
+ */
+int ms912x_read_custom_timing(struct ms912x_device *ms912x,
+			      struct ms912x_custom_mode *modes,
+			      unsigned int *num_modes)
 {
 	struct ms912x_custom_timing_record record;
 	unsigned int num_records, i;
@@ -265,7 +272,7 @@ int ms912x_read_custom_timing(struct ms912x_device *ms912x)
 	u8 marker[7];
 	int base, ret;
 
-	ms912x->num_custom_modes = 0;
+	*num_modes = 0;
 
 	base = ms912x_custom_timing_base(ms912x);
 	if (base < 0)
@@ -278,7 +285,7 @@ int ms912x_read_custom_timing(struct ms912x_device *ms912x)
 	if (!memcmp(marker, "modify1", sizeof(marker)))
 		num_records = 1;
 	else if (!memcmp(marker, "modify2", sizeof(marker)))
-		num_records = 2;
+		num_records = MS912X_MAX_CUSTOM_MODES;
 	else
 		return 0;
 
@@ -287,51 +294,28 @@ int ms912x_read_custom_timing(struct ms912x_device *ms912x)
 					base + MS912X_CUSTOM_TIMING_OFFSET +
 						i * MS912X_CUSTOM_TIMING_STRIDE,
 					&record, sizeof(record));
-		if (ret) {
+		if (!ret)
+			ret = ms912x_decode_custom_timing(&modes[*num_modes],
+							  &record);
+		if (ret)
 			error = ret;
-			continue;
-		}
-
-		ret = ms912x_decode_custom_timing(
-			&ms912x->custom_modes[ms912x->num_custom_modes],
-			&record);
-		if (ret) {
-			error = ret;
-			continue;
-		}
-
-		ms912x->num_custom_modes++;
+		else
+			(*num_modes)++;
 	}
 
-	return ms912x->num_custom_modes ? ms912x->num_custom_modes : error;
+	return error;
 }
 
 static int ms912x_write_6_bytes(struct ms912x_device *ms912x,
 				u8 address, const void *data)
 {
-	struct ms912x_write_request request;
-	struct usb_device *usb_dev;
-	int idx, ret;
+	struct ms912x_write_request request = {
+		.type = MS912X_REQ_TYPE_WRITE_6_BYTES,
+		.addr = address,
+	};
 
-	if (!drm_dev_enter(&ms912x->drm, &idx))
-		return -ENODEV;
-
-	mutex_lock(&ms912x->ctrl_lock);
-
-	usb_dev = interface_to_usbdev(ms912x->intf);
-	request.type = MS912X_REQ_TYPE_WRITE_6_BYTES;
-	request.addr = address;
 	memcpy(request.data, data, sizeof(request.data));
-
-	ret = usb_control_msg_send(usb_dev, 0, HID_REQ_SET_REPORT,
-				   USB_DIR_OUT | USB_TYPE_CLASS |
-					   USB_RECIP_INTERFACE,
-				   0x0300, 0, &request, sizeof(request),
-				   USB_CTRL_SET_TIMEOUT, GFP_KERNEL);
-	mutex_unlock(&ms912x->ctrl_lock);
-	drm_dev_exit(idx);
-
-	return ret;
+	return ms912x_control(ms912x, &request, false);
 }
 
 int ms912x_power_on(struct ms912x_device *ms912x)

@@ -22,12 +22,21 @@ quebrada ao tirar e recolocar o cabo. Este fork corrige isso. O que mudou está 
 | Não compila no kernel 7.2+ | O Linux 7.2 renomeou `drm_atomic_state` para `drm_atomic_commit` | Escolhe o tipo certo pela versão do kernel, então o DKMS continua funcionando quando o kernel atualiza | `5202575` |
 | Instalação duplicada e frágil | O script antigo copiava o `.ko` à mão **e também** instalava pelo DKMS, e jogava a pasta inteira em `/usr/src` | Instalador e desinstalador novos, só pelo DKMS, removendo versões antigas. O build usa o mesmo compilador do kernel | `042b421`, `8a7b3d9` |
 | Ao tirar e recolocar o cabo, o monitor voltava **com parte da imagem preta** | A troca de resolução são vários comandos USB, e as leituras de HPD/EDID em segundo plano entravam no meio da sequência | A sequência de troca de resolução roda inteira, sem interrupção (`seq_lock`) | `8d12ac0` |
-| Ao recolocar o cabo, o monitor VGA às vezes voltava como **"HDMI"**, e o desktop perdia o arranjo das telas | Logo depois de ligar, o chip informa "HDMI" até detectar o monitor (até ~4 s) | O driver espera o monitor ser detectado (até 5 s) antes de ler o tipo de porta. O probe é assíncrono, então essa espera não segura as outras portas USB | `8d12ac0` |
+| Ao recolocar o cabo, o monitor VGA às vezes voltava como **"HDMI"**, e o desktop perdia o arranjo das telas | Logo depois de ligar, o chip informa "HDMI" até detectar o monitor (até ~4 s) | A saída sempre se chama VGA-1. Quando o chip muda de HDMI para VGA, o driver configura a resolução de novo | `8d12ac0`, `2b3d29d` |
+| O Xorg podia **travar e fechar** ao tirar o adaptador, e o KDE Plasma 5 não conseguia ligar uma tela conectada depois do login | A placa de vídeo aparecia e sumia junto com o adaptador | A placa existe desde o boot, e o adaptador só conecta um monitor a ela. Um adaptador que volta em até 3 segundos não é tratado como desconectado | `2b3d29d`, `f71afb7` |
+| Depois de um erro na USB, a imagem podia ficar errada até recolocar o adaptador | Os comandos não eram repetidos, e nada configurava o adaptador de novo | Os comandos que falham são repetidos. Se não resolver, o driver configura o adaptador de novo. Um adaptador que não responde é tratado como desconectado, e o desktop não fica esperando por ele | `77617a2`, `2b3d29d` |
+| O cursor do mouse podia piscar em **todas** as telas | O driver não tinha cursor próprio, então o Xorg desenhava o cursor por software nas telas de todas as placas | O driver desenha o cursor na imagem | `b6f4080` |
+| Adaptadores VGA podiam mandar sinal de TV para um monitor sem EDID | O chip pode informar uma saída de TV nesse caso | O driver usa VGA, e a opção `port_type` escolhe a saída à mão | `b8b3228` |
+| Não compilava em kernels anteriores ao 6.17 | Funções mais novas do kernel | Compila do 6.8 em diante | `afe9af5` |
 
 Testado em: Linux Mint 22.3 (kernel 7.0), Cinnamon em X11, AMD Ryzen 5700G (Radeon Vega),
 adaptador `534d:6021` (USB 2.0, saída VGA) com monitor 1920×1080, junto com dois monitores na
-própria placa. A compatibilidade com o kernel 7.2+ foi conferida no código do kernel, mas não
-testada num kernel 7.2 de verdade.
+própria placa.
+
+As mudanças a partir de `77617a2` foram testadas no Ubuntu 24.04 (kernel 6.8), KDE Plasma 5.27 em X11,
+Intel Iris Xe, com um adaptador `534d:6021` que tem saída VGA mas informa HDMI, e em máquinas
+virtuais com os kernels 6.8, 7.0 e 7.3. O kernel 7.3 e as últimas pequenas correções, para casos
+raros, só foram testados com um adaptador emulado.
 
 ---
 
@@ -61,13 +70,26 @@ cd MacroSilicon-USBDisplay_Adapters-MS912
 sudo bash instalar.sh
 ```
 
-O script remove versões antigas, instala pelo DKMS e carrega o driver. Se o driver já estiver
-carregado, a versão nova passa a valer no próximo boot.
+O script remove versões antigas, instala pelo DKMS e faz o driver carregar no boot.
+**Reinicie o computador depois.**
 
 ### 3. Resolução
 
 Se o monitor não informar as resoluções dele (comum em VGA, veja abaixo), escolha a resolução
 certa uma vez em **Configurações → Monitores**. O desktop guarda a escolha.
+
+### 4. Só se a tela continuar preta
+
+O driver usa a saída que o chip informa. Isto escolhe VGA à mão (5 é HDMI, -1 volta ao automático
+depois que o adaptador ficar 5 segundos desconectado):
+
+```bash
+echo 2 | sudo tee /sys/module/ms912x/parameters/port_type
+```
+
+Para manter a escolha, coloque `options ms912x port_type=2` em `/etc/modprobe.d/ms912x.conf`. Alguns
+adaptadores com saída VGA informam HDMI e têm um conversor dentro: esses precisam de HDMI e ficam com
+a tela preta com 2.
 
 ---
 
@@ -84,6 +106,10 @@ sudo bash desinstalar.sh
 - **USB 2.0 (`534d:6021`)**: cerca de 31 MB/s. Texto, janelas e mouse ficam lisos porque só a
   área alterada é enviada. A tela inteira mudando (vídeo em tela cheia a 1920×1080) fica em
   ~7 quadros por segundo. Isso é limite físico da porta.
+- **Um adaptador por vez**: com dois conectados, o driver usa o último que foi conectado.
+- **A tela pode continuar no desktop sem monitor**: alguns adaptadores sempre informam um monitor.
+  Tire o adaptador, não só o monitor.
+- **Sem console de texto** no monitor USB, só o desktop.
 - **VGA sem EDID**: se o monitor ou o cabo VGA não entregam o EDID, o driver oferece os modos
   padrão (até 1920×1200) e o desktop começa em 1024×768.
 - **X11 com placa AMD (amdgpu): não desligue o TearFree.** Com `Option "TearFree" "off"`, o
@@ -103,7 +129,7 @@ sudo bash desinstalar.sh
 ## Para quem for mexer no código
 
 - `insmod.sh` compila e carrega o driver da pasta, sem instalar. Use só para testes; ele some no
-  reboot.
+  reboot. Faça logout antes, porque o desktop usa a placa do driver mesmo sem o adaptador.
 - `re_notes/` tem as anotações e os scripts de engenharia reversa do autor original (em inglês):
   como os comandos USB, os registradores e o formato da imagem foram descobertos.
 - Os comentários dentro do código (`*.c`, `*.h`) seguem em inglês, padrão do kernel Linux e do
@@ -118,5 +144,7 @@ sudo bash desinstalar.sh
 - [brainrom](https://github.com/brainrom): HPD e EDID em segundo plano (PR #46).
 - Davi Castro: este fork, a leitura otimizada para memória WC, a reconexão estável, a
   compatibilidade com kernel 7.2+ e a instalação pelo DKMS.
+- [q494](https://github.com/q494): a placa que existe desde o boot, a recuperação depois de erros na
+  USB, o cursor do mouse, a opção `port_type` e o suporte aos kernels 6.8 a 6.16.
 
 Licença GPL-2.0, igual ao original (veja `LICENSE`).

@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/array_size.h>
+#include <linux/build_bug.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
+#include <linux/lockdep.h>
+#include <linux/minmax.h>
+#include <linux/moduleparam.h>
+#include <linux/string.h>
 #include <linux/workqueue.h>
 
 #include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_connector.h>
-#include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_encoder.h>
 #include <drm/drm_modes.h>
@@ -17,62 +21,55 @@
 
 #include "ms912x.h"
 
-static int ms912x_get_connector_type(struct ms912x_device *ms912x)
+static int ms912x_forced_port = -1;
+module_param_named(port_type, ms912x_forced_port, int, 0644);
+MODULE_PARM_DESC(port_type,
+		 "Video output: 2 = VGA, 5 = HDMI, -1 = the one the chip reports (default). A change applies at once, -1 when the adapter was unplugged for 5 seconds");
+
+/*
+ * With a monitor that has no EDID, VGA adapters can report a TV output, and
+ * the chip then generates a TV signal. Use VGA instead.
+ * HDMI is also what the chip reports after power-up, until it has found a VGA
+ * monitor. So once it has, HDMI means nothing until that monitor is gone.
+ */
+static int ms912x_pick_port(struct ms912x_device *ms912x, int detected)
 {
-	int port_type;
+	int forced = READ_ONCE(ms912x_forced_port);
 
-	port_type = ms912x_read_byte(ms912x, MS912X_REG_VIDEO_PORT);
-	if (port_type < 0) {
-		drm_warn(&ms912x->drm,
-			 "failed to read video port type: %d\n", port_type);
-		ms912x->port_type = MS912X_VIDEO_PORT_UNKNOWN;
-		return DRM_MODE_CONNECTOR_Unknown;
-	}
+	if (forced >= MS912X_VIDEO_PORT_CVBS &&
+	    forced <= MS912X_VIDEO_PORT_DIGITAL)
+		return forced;
 
-	ms912x->port_type = port_type;
-
-	switch (ms912x->port_type) {
+	switch (detected) {
 	case MS912X_VIDEO_PORT_CVBS:
-		return DRM_MODE_CONNECTOR_Composite;
 	case MS912X_VIDEO_PORT_SVIDEO:
-		return DRM_MODE_CONNECTOR_SVIDEO;
-	case MS912X_VIDEO_PORT_VGA:
-		return DRM_MODE_CONNECTOR_VGA;
-	case MS912X_VIDEO_PORT_YPBPR:
-		return DRM_MODE_CONNECTOR_Component;
-	case MS912X_VIDEO_PORT_HDMI:
-		return DRM_MODE_CONNECTOR_HDMIA;
-	case MS912X_VIDEO_PORT_DIGITAL:
-		return DRM_MODE_CONNECTOR_DPI;
 	case MS912X_VIDEO_PORT_CVBS_SVIDEO:
-		return DRM_MODE_CONNECTOR_9PinDIN;
+		return MS912X_VIDEO_PORT_VGA;
+	case MS912X_VIDEO_PORT_HDMI:
+		if (READ_ONCE(ms912x->port_type) == MS912X_VIDEO_PORT_VGA)
+			return MS912X_VIDEO_PORT_VGA;
+		return detected;
 	default:
-		drm_warn(&ms912x->drm,
-			 "unknown video port type: %d\n", port_type);
-		ms912x->port_type = MS912X_VIDEO_PORT_UNKNOWN;
-		return DRM_MODE_CONNECTOR_Unknown;
+		return detected;
 	}
 }
 
-static int
-ms912x_get_encoder_type(enum ms912x_video_port port_type)
+/* On a mode set the chip enables the output named in its port register */
+int ms912x_select_port(struct ms912x_device *ms912x)
 {
-	switch (port_type) {
-	case MS912X_VIDEO_PORT_VGA:
-		return DRM_MODE_ENCODER_DAC;
-	case MS912X_VIDEO_PORT_CVBS:
-	case MS912X_VIDEO_PORT_SVIDEO:
-	case MS912X_VIDEO_PORT_YPBPR:
-	case MS912X_VIDEO_PORT_CVBS_SVIDEO:
-		return DRM_MODE_ENCODER_TVDAC;
-	case MS912X_VIDEO_PORT_HDMI:
-		return DRM_MODE_ENCODER_TMDS;
-	case MS912X_VIDEO_PORT_DIGITAL:
-		return DRM_MODE_ENCODER_DPI;
-	case MS912X_VIDEO_PORT_UNKNOWN:
-	default:
-		return DRM_MODE_ENCODER_NONE;
-	}
+	int detected, port;
+
+	detected = ms912x_read_byte(ms912x, MS912X_REG_VIDEO_PORT);
+	if (detected < 0)
+		return detected;
+
+	port = ms912x_pick_port(ms912x, detected);
+	if (port == detected)
+		return 0;
+
+	drm_info(&ms912x->drm, "changing video port type from %d to %d\n",
+		 detected, port);
+	return ms912x_write_byte(ms912x, MS912X_REG_VIDEO_PORT, port);
 }
 
 static int ms912x_read_edid(void *data, u8 *buf, unsigned int block, size_t len)
@@ -94,183 +91,218 @@ static int ms912x_read_edid(void *data, u8 *buf, unsigned int block, size_t len)
 
 #define MS912X_HPD_POLL_MS	500
 #define MS912X_HPD_SETTLE_MS	200
+/*
+ * A few seconds after it is plugged in, the adapter reconnects by itself and
+ * finds its monitor again. Don't bother the desktop with that.
+ */
+#define MS912X_GONE_MS		3000
+#define MS912X_MAX_SETUPS	6	/* then try once in 32 seconds */
+#define MS912X_SETUP_HELD_MS	60000
 #define MS912X_EDID_RETRIES	3
 #define MS912X_EDID_RETRY_MS	50
+#define MS912X_EDID_CHECK_MS	10000
 
-static int ms912x_read_hpd_status(struct ms912x_device *ms912x)
+/*
+ * Tells if there is a monitor, and at which port. An adapter that doesn't
+ * answer has no monitor either.
+ */
+static bool ms912x_find_monitor(struct ms912x_device *ms912x, int *port)
 {
+	u8 data[2];	/* the two registers are neighbours */
 	int ret;
+
+	static_assert(MS912X_REG_DISPLAY_STATUS == MS912X_REG_VIDEO_PORT + 1);
 
 	/* Never between the steps of a mode set sequence */
 	mutex_lock(&ms912x->seq_lock);
-	ret = ms912x_read_byte(ms912x, MS912X_REG_DISPLAY_STATUS);
+	ret = ms912x_read_bytes(ms912x, MS912X_REG_VIDEO_PORT, data,
+				sizeof(data));
 	mutex_unlock(&ms912x->seq_lock);
 
-	if (ret < 0)
-		return ret;
+	*port = MS912X_VIDEO_PORT_UNKNOWN;
+	if (ret || data[1] != 1)
+		return false;
 
-	return ret == 1;
+	*port = data[0];
+	return true;
+}
+
+static const struct drm_edid *
+ms912x_read_monitor_edid(struct ms912x_device *ms912x)
+{
+	const struct drm_edid *edid;
+	int retry;
+
+	for (retry = 0; retry < MS912X_EDID_RETRIES; retry++) {
+		if (retry)
+			msleep(MS912X_EDID_RETRY_MS);
+
+		mutex_lock(&ms912x->seq_lock);
+		edid = drm_edid_read_custom(&ms912x->connector,
+					    ms912x_read_edid, ms912x);
+		mutex_unlock(&ms912x->seq_lock);
+		if (edid)
+			return edid;
+	}
+
+	return NULL;
+}
+
+static bool ms912x_same_edid(const struct drm_edid *a, const struct drm_edid *b)
+{
+	const struct edid *raw_a = drm_edid_raw(a), *raw_b = drm_edid_raw(b);
+
+	if (!raw_a || !raw_b)
+		return raw_a == raw_b;
+
+	return raw_a->extensions == raw_b->extensions &&
+	       !memcmp(raw_a, raw_b, (raw_a->extensions + 1) * EDID_LENGTH);
 }
 
 /*
- * Poll HPD status in our own worker.  On connect, read the EDID before
- * reporting the connection, so the userspace probe never has to wait for
- * the slow HID bus.  On disconnect, EDID can be dropped immediately.
+ * Looks for the adapter and its monitor, and tells the desktop what changed.
+ * Runs every half second while an adapter is plugged in. The EDID is read
+ * before a monitor is reported, so that userspace never has to wait for the
+ * slow HID bus.
  */
 void ms912x_hpd_work(struct work_struct *work)
 {
 	struct ms912x_device *ms912x =
 		container_of(to_delayed_work(work), struct ms912x_device,
 			     hpd_work);
-	struct drm_connector *connector = &ms912x->connector;
-	enum drm_connector_status old_status, new_status;
-	enum ms912x_edid_state edid_state;
+	int detected, detected2, port_type = MS912X_VIDEO_PORT_UNKNOWN;
 	const struct drm_edid *edid = NULL;
-	bool do_read, enabled;
-	int raw;
+	bool was_connected = ms912x->connected;	/* only changed here */
+	bool plugged_in, connected, setup, changed;
 
-	if (drm_dev_is_unplugged(&ms912x->drm))
-		return;
+	plugged_in = ms912x_get_adapter(ms912x) != NULL;
+	if (plugged_in)
+		ms912x_put_adapter(ms912x);
 
-	raw = ms912x_read_hpd_status(ms912x);
-	if (raw < 0)
-		goto reschedule;
+	connected = plugged_in && ms912x_find_monitor(ms912x, &detected);
+	if (connected)
+		port_type = ms912x_pick_port(ms912x, detected);
 
-	new_status = raw ? connector_status_connected :
-			   connector_status_disconnected;
-
-	mutex_lock(&ms912x->hpd_lock);
-	old_status = ms912x->hpd_status;
-	edid_state = ms912x->edid_state;
-	enabled = ms912x->hpd_enabled;
-	mutex_unlock(&ms912x->hpd_lock);
-	if (!enabled)
-		return;
-
-	/* Ignore a single-sample HPD-status glitch.  The Windows driver
-	 * also waits 200 ms after HPD before reading EDID.
+	/* Ignore a single-sample glitch.  The Windows driver also waits
+	 * 200 ms after HPD before reading EDID.
 	 */
-	if (new_status != old_status) {
+	if (plugged_in &&
+	    (connected != READ_ONCE(ms912x->ready) ||
+	     (connected && port_type != ms912x->port_type))) {
 		msleep(MS912X_HPD_SETTLE_MS);
-
-		raw = ms912x_read_hpd_status(ms912x);
-		if (raw < 0)
-			goto reschedule;
-
-		if ((raw ? connector_status_connected :
-			   connector_status_disconnected) != new_status)
-			goto reschedule;
+		if (ms912x_find_monitor(ms912x, &detected2) != connected ||
+		    detected2 != detected)
+			goto again;
 	}
 
-	do_read = new_status == connector_status_connected &&
-		  (new_status != old_status ||
-		   edid_state == MS912X_EDID_NONE);
-
-	mutex_lock(&ms912x->hpd_lock);
-	enabled = ms912x->hpd_enabled;
-	mutex_unlock(&ms912x->hpd_lock);
-	if (!enabled)
-		return;
-
-	if (do_read) {
-		int retry;
-
-		for (retry = 0; retry < MS912X_EDID_RETRIES; retry++) {
-			mutex_lock(&ms912x->seq_lock);
-			edid = drm_edid_read_custom(connector, ms912x_read_edid,
-						    ms912x);
-			mutex_unlock(&ms912x->seq_lock);
-			if (edid)
-				break;
-			if (retry + 1 < MS912X_EDID_RETRIES)
-				msleep(MS912X_EDID_RETRY_MS);
-		}
-
-		/* The monitor may have disappeared while we were reading. */
-		raw = ms912x_read_hpd_status(ms912x);
-		if (raw < 0) {
-			drm_edid_free(edid);
-			goto reschedule;
-		}
-
-		if (!raw) {
-			drm_edid_free(edid);
-			edid = NULL;
-			new_status = connector_status_disconnected;
-			do_read = false;
-
-			if (new_status == old_status)
-				goto reschedule;
-		}
-	} else if (new_status == old_status) {
-		goto reschedule;
-	}
-
-	mutex_lock(&ms912x->hpd_lock);
-	if (!ms912x->hpd_enabled) {
-		mutex_unlock(&ms912x->hpd_lock);
-		drm_edid_free(edid);
-		return;
-	}
-
-	if (new_status == connector_status_disconnected) {
-		drm_edid_free(ms912x->edid);
-		ms912x->edid = NULL;
-		ms912x->edid_state = MS912X_EDID_NONE;
+	if (connected) {
+		ms912x->last_seen = jiffies;
+		/*
+		 * The chip can take seconds to find out which output is in
+		 * use, and another output needs a mode set.
+		 */
+		if (port_type != ms912x->port_type)
+			ms912x_set_ready(ms912x, false);
 	} else {
-		drm_edid_free(ms912x->edid);
-		ms912x->edid = edid;
-		edid = NULL;
-		ms912x->edid_state = ms912x->edid ? MS912X_EDID_VALID :
-						   MS912X_EDID_FAILED;
+		/* When it is back it gets mode and picture again */
+		ms912x_set_ready(ms912x, false);
+		if (was_connected &&
+		    time_before(jiffies, ms912x->last_seen +
+					 msecs_to_jiffies(MS912X_GONE_MS)))
+			goto again;
 	}
 
-	ms912x->hpd_status = new_status;
-	mutex_unlock(&ms912x->hpd_lock);
+	setup = connected && !READ_ONCE(ms912x->ready);
+	if (setup) {
+		drm_info(&ms912x->drm,
+			 "chip reports video port type %d, using %d\n",
+			 detected, port_type);
+		edid = ms912x_read_monitor_edid(ms912x);
+		/* The monitor may have disappeared while we were reading. */
+		if (!ms912x_find_monitor(ms912x, &detected2)) {
+			drm_edid_free(edid);
+			goto again;
+		}
+		/*
+		 * If it was only away for a moment, its EDID is known. The port
+		 * type isn't if this may be another adapter.
+		 */
+		ms912x->edid_kept =
+			!edid && was_connected && ms912x->edid &&
+			ms912x->port_type != MS912X_VIDEO_PORT_UNKNOWN;
+		if (ms912x->edid_kept)
+			edid = drm_edid_dup(ms912x->edid);
+		ms912x->setups = min(ms912x->setups + 1, MS912X_MAX_SETUPS);
+		ms912x->last_setup = jiffies;
+	} else {
+		/*
+		 * There is nothing to set up, or the last setup has held. But a
+		 * picture that is still on its way could be stuck, so while a
+		 * video keeps the adapter busy, only time can tell.
+		 */
+		if (!work_busy(&ms912x->request.work) ||
+		    time_after(jiffies,
+			       ms912x->last_setup +
+				       msecs_to_jiffies(MS912X_SETUP_HELD_MS)))
+			ms912x->setups = 0;
+		/* The desktop has no reason to repeat its last change */
+		if (connected && (READ_ONCE(ms912x->missed) ||
+				  READ_ONCE(ms912x->cursor_missed)))
+			ms912x_restore_display(ms912x, false);
+		if (connected && ms912x->edid_kept &&
+		    time_after(jiffies,
+			       ms912x->last_setup +
+				       msecs_to_jiffies(MS912X_EDID_CHECK_MS))) {
+			/* Without one now, it is probably another monitor */
+			ms912x->edid_kept = false;
+			edid = ms912x_read_monitor_edid(ms912x);
+		} else if (connected == was_connected) {
+			goto again;
+		}
+	}
 
+	mutex_lock(&ms912x->hpd_lock);
+	changed = connected != was_connected ||
+		  port_type != ms912x->port_type ||
+		  !ms912x_same_edid(edid, ms912x->edid);
+	swap(ms912x->edid, edid);
+	WRITE_ONCE(ms912x->port_type, port_type);
+	ms912x->connected = connected;
+	mutex_unlock(&ms912x->hpd_lock);
 	drm_edid_free(edid);
+	was_connected = connected;
 
-	mutex_lock(&ms912x->hpd_lock);
-	enabled = ms912x->hpd_enabled;
-	mutex_unlock(&ms912x->hpd_lock);
-
-	if (enabled && (new_status != old_status || do_read) &&
-	    !drm_dev_is_unplugged(&ms912x->drm))
+	/* The desktop may not have noticed that the monitor was away */
+	if (setup)
+		ms912x_restore_display(ms912x, true);
+	/* Makes Xorg look at the outputs of all graphics cards */
+	if (changed)
 		drm_kms_helper_hotplug_event(&ms912x->drm);
-
-reschedule:
-	mutex_lock(&ms912x->hpd_lock);
-	enabled = ms912x->hpd_enabled;
-	mutex_unlock(&ms912x->hpd_lock);
-
-	if (enabled && !drm_dev_is_unplugged(&ms912x->drm))
+again:
+	/*
+	 * Without an adapter, go on until its monitor is reported as gone. If
+	 * a setup doesn't hold, wait twice as long after the next one.
+	 */
+	if (plugged_in || was_connected)
 		queue_delayed_work(system_long_wq, &ms912x->hpd_work,
-				   msecs_to_jiffies(MS912X_HPD_POLL_MS));
+				   msecs_to_jiffies(MS912X_HPD_POLL_MS <<
+						    ms912x->setups));
 }
 
-void ms912x_hpd_start(struct ms912x_device *ms912x)
+/* Only while the work is stopped */
+void ms912x_start(struct ms912x_device *ms912x)
 {
-	mutex_lock(&ms912x->hpd_lock);
-	if (ms912x->hpd_enabled) {
-		mutex_unlock(&ms912x->hpd_lock);
-		return;
-	}
-	ms912x->hpd_enabled = true;
-	mutex_unlock(&ms912x->hpd_lock);
-
-	queue_delayed_work(system_long_wq, &ms912x->hpd_work, 0);
+	ms912x->last_seen = jiffies;
+	ms912x->setups = 0;
+	mod_delayed_work(system_long_wq, &ms912x->hpd_work, 0);
 }
 
-void ms912x_hpd_stop(struct ms912x_device *ms912x)
+/* After this, only the caller uses the adapter */
+void ms912x_stop(struct ms912x_device *ms912x)
 {
-	mutex_lock(&ms912x->hpd_lock);
-	ms912x->hpd_enabled = false;
-	drm_edid_free(ms912x->edid);
-	ms912x->edid = NULL;
-	ms912x->edid_state = MS912X_EDID_NONE;
-	mutex_unlock(&ms912x->hpd_lock);
-
 	cancel_delayed_work_sync(&ms912x->hpd_work);
+	ms912x_set_ready(ms912x, false);
+	cancel_work_sync(&ms912x->request.work);
 }
 
 static int ms912x_add_cea_modes(struct drm_connector *connector,
@@ -333,12 +365,14 @@ ms912x_add_default_hdmi_vga_modes(struct drm_connector *connector)
 	return count;
 }
 
-static int ms912x_add_custom_mode(struct drm_connector *connector)
+static int ms912x_add_custom_modes(struct drm_connector *connector)
 {
 	struct ms912x_device *ms912x = to_ms912x(connector->dev);
 	struct drm_display_mode *mode;
 	unsigned int i;
 	int count = 0;
+
+	lockdep_assert_held(&ms912x->hpd_lock);
 
 	for (i = 0; i < ms912x->num_custom_modes; i++) {
 		mode = drm_mode_duplicate(
@@ -354,35 +388,39 @@ static int ms912x_add_custom_mode(struct drm_connector *connector)
 	return count;
 }
 
+/* Never touch USB here: this can be called while userspace holds a
+ * compositor-wide lock.
+ */
 static int ms912x_connector_get_modes(struct drm_connector *connector)
 {
 	struct ms912x_device *ms912x = to_ms912x(connector->dev);
 	const struct drm_edid *edid = NULL;
-	int ret = ms912x_add_custom_mode(connector);
+	enum ms912x_video_port port_type;
+	int ret;
 
-	if (ms912x->port_type == MS912X_VIDEO_PORT_CVBS ||
-	    ms912x->port_type == MS912X_VIDEO_PORT_SVIDEO ||
-	    ms912x->port_type == MS912X_VIDEO_PORT_CVBS_SVIDEO ||
-	    ms912x->port_type == MS912X_VIDEO_PORT_UNKNOWN)
-		return ret + ms912x_add_cvbs_svideo_modes(connector);
-
-	if (ms912x->port_type == MS912X_VIDEO_PORT_YPBPR)
-		return ret + ms912x_add_ypbpr_modes(connector);
-
-	/* Never touch USB here: get_modes can be called while userspace
-	 * holds a compositor-wide lock.  Use the prefetched EDID, or fall
-	 * back to the generic HDMI/VGA modes until the worker has it.
-	 */
 	mutex_lock(&ms912x->hpd_lock);
+	ret = ms912x_add_custom_modes(connector);
+	port_type = ms912x->port_type;
 	if (ms912x->edid)
 		edid = drm_edid_dup(ms912x->edid);
 	mutex_unlock(&ms912x->hpd_lock);
 
-	if (!edid)
-		return ret + ms912x_add_default_hdmi_vga_modes(connector);
+	switch (port_type) {
+	case MS912X_VIDEO_PORT_CVBS:
+	case MS912X_VIDEO_PORT_SVIDEO:
+	case MS912X_VIDEO_PORT_CVBS_SVIDEO:
+		ret += ms912x_add_cvbs_svideo_modes(connector);
+		break;
+	case MS912X_VIDEO_PORT_YPBPR:
+		ret += ms912x_add_ypbpr_modes(connector);
+		break;
+	default:
+		if (!edid)
+			ret += ms912x_add_default_hdmi_vga_modes(connector);
+		else if (drm_edid_connector_update(connector, edid) >= 0)
+			ret += drm_edid_connector_add_modes(connector);
+	}
 
-	if (drm_edid_connector_update(connector, edid) >= 0)
-		ret += drm_edid_connector_add_modes(connector);
 	drm_edid_free(edid);
 	return ret;
 }
@@ -391,15 +429,14 @@ static enum drm_connector_status ms912x_detect(struct drm_connector *connector,
 					       bool force)
 {
 	struct ms912x_device *ms912x = to_ms912x(connector->dev);
-	enum drm_connector_status status;
-
-	(void)force;
+	bool connected;
 
 	mutex_lock(&ms912x->hpd_lock);
-	status = ms912x->hpd_status;
+	connected = ms912x->connected;
 	mutex_unlock(&ms912x->hpd_lock);
 
-	return status;
+	return connected ? connector_status_connected :
+			   connector_status_disconnected;
 }
 
 static const struct drm_encoder_funcs ms912x_encoder_funcs = {
@@ -419,50 +456,17 @@ static const struct drm_connector_funcs ms912x_connector_funcs = {
 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
 };
 
-#define MS912X_PORT_SETTLE_TIMEOUT_MS	5000
-#define MS912X_PORT_SETTLE_POLL_MS	100
-
 /*
- * Right after power-up the chip reports the chip default (HDMI) as its
- * video port type until it has detected the monitor, which can take a few
- * seconds. Reading it too early registers a VGA adapter as HDMI, and the
- * changed connector name makes the desktop treat it as a new monitor.
- * Wait (bounded) for HPD before reading it. Probe is asynchronous, so this
- * does not hold up the rest of USB enumeration.
+ * The connector is there before any adapter, so its type can't follow the
+ * chip's video port type. It only names the output: VGA-1.
  */
-static void ms912x_wait_port_settle(struct ms912x_device *ms912x)
-{
-	unsigned long deadline =
-		jiffies + msecs_to_jiffies(MS912X_PORT_SETTLE_TIMEOUT_MS);
-	int status;
-
-	do {
-		status = ms912x_read_byte(ms912x, MS912X_REG_DISPLAY_STATUS);
-		if (status < 0)
-			return;
-		if (status == 1) {
-			msleep(MS912X_HPD_SETTLE_MS);
-			return;
-		}
-		msleep(MS912X_PORT_SETTLE_POLL_MS);
-	} while (time_before(jiffies, deadline));
-
-	drm_info(&ms912x->drm,
-		 "no monitor detected yet, video port type may be the chip default\n");
-}
-
 int ms912x_connector_init(struct ms912x_device *ms912x)
 {
 	int ret;
-	int connector_type;
-	int encoder_type;
-
-	ms912x_wait_port_settle(ms912x);
-	connector_type = ms912x_get_connector_type(ms912x);
-	encoder_type = ms912x_get_encoder_type(ms912x->port_type);
 
 	ret = drm_encoder_init(&ms912x->drm, &ms912x->encoder,
-			       &ms912x_encoder_funcs, encoder_type, NULL);
+			       &ms912x_encoder_funcs, DRM_MODE_ENCODER_DAC,
+			       NULL);
 	if (ret)
 		return ret;
 	ms912x->encoder.possible_crtcs = drm_crtc_mask(&ms912x->crtc);
@@ -470,7 +474,8 @@ int ms912x_connector_init(struct ms912x_device *ms912x)
 	drm_connector_helper_add(&ms912x->connector,
 				 &ms912x_connector_helper_funcs);
 	ret = drm_connector_init(&ms912x->drm, &ms912x->connector,
-				 &ms912x_connector_funcs, connector_type);
+				 &ms912x_connector_funcs,
+				 DRM_MODE_CONNECTOR_VGA);
 	if (ret)
 		return ret;
 

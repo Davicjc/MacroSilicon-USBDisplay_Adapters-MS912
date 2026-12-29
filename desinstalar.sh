@@ -16,7 +16,10 @@ for versao in $(dkms status "$NOME" 2>/dev/null | sed -n "s|^$NOME/\([^,:]*\).*|
     rm -rf "/usr/src/$NOME-$versao"
 done
 
+rm -f "/usr/lib/modules-load.d/$NOME.conf" "/usr/lib/modprobe.d/$NOME-softdep.conf" \
+    "/usr/share/X11/xorg.conf.d/10-$NOME.conf"
+
 if [ -d "/sys/module/$NOME" ]; then
-    echo "O módulo continua carregado até o próximo boot (ou: sudo modprobe -r $NOME)."
+    echo "O módulo continua carregado até o próximo boot."
 fi
 echo "Pronto."
